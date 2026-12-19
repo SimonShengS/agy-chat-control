@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "control": {
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcp_server.py"
+      ]
+    }
+  }
+}

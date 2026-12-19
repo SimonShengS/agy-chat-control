@@ -1,0 +1,9 @@
+{
+  "display_name": "AGY Chat Control Sidecar",
+  "description": "Delivers queued cross-conversation messages via native agentapi and pushes target replies back to the originating conversation.",
+  "command": "python",
+  "args": [
+    "../../src/relay_daemon.py"
+  ],
+  "restart_policy": "on-failure"
+}
