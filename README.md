@@ -31,8 +31,8 @@ When you maintain multiple specialized long-lived conversations in a project (e.
 ### Core Features
 
 - **Dual Delivery Modes (`--as-user` toggle)**:
-  - `as_user=true` *(default)*: Delivered via Sidecar `agentapi send-message --as-user` (explicit user turn in the target conversation), optionally overriding `--model`.
-  - `as_user=false`: Delivered as an agent `SYSTEM_MESSAGE` with optional `--title`.
+  - `as_user=true` *(default)*: Delivered via Sidecar `agentapi send-message --as-user` (`<USER_REQUEST>` in the target conversation), optionally overriding `--model`. **Recommended by default—especially when the master conversation acts on behalf of the user to manage, instruct, or drive other conversations** (highest instruction compliance, with full audit trail via `[agy-chat-control req=<id>]`).
+  - `as_user=false`: Delivered as an agent `SYSTEM_MESSAGE` with optional `--title`. Both modes work for simple information passing; use `as_user=false` when you want pure status/FYI notifications without polluting the target's human chat bubbles, or when you intentionally want a lower-authority notice that won't override the user's original instructions in the target conversation.
 - **Automatic Reply Capture & Reactive Callback (`auto_reply=true` by default)**:
   - Non-blocking enqueue: the master conversation finishes its turn immediately and wakes up reactively when the target finishes—no polling loops or shell `sleep`.
   - **Full reply restoration**: Automatically restores host-truncated `PLANNER_RESPONSE` entries from `transcript_full.jsonl` and archives the full reply to `~/.gemini/antigravity/agy-chat-control/replies/<message_id>.md`.
@@ -142,8 +142,8 @@ python scripts/sync_plugin.py
 ### 核心功能
 
 - **支持 `--as-user` 双模式切换**：
-  - `as_user=true`（**默认**）：由 Sidecar 调用 `agentapi send-message --as-user`，以真实用户发言身份驱动目标会话，并支持按次指定 `--model`。
-  - `as_user=false`：以 agent `SYSTEM_MESSAGE` 发送通知类消息，支持指定 `--title`。
+  - `as_user=true`（**默认推荐**）：由 Sidecar 调用 `agentapi send-message --as-user`，以真实用户发言形态（`<USER_REQUEST>`）驱动目标会话，支持按次指定 `--model`，同时保留 `[agy-chat-control req=<id>]` 与数据库完整追溯记录。**日常默认使用此模式，尤其适合主控会话代替用户管理、下发任务和驱动其他会话**（模型指令服从度最高）。
+  - `as_user=false`：以 agent `SYSTEM_MESSAGE` 形态发送，支持自定义 `--title`。如果只是传递信息两种模式都可用；当你只想发纯进度通知/提醒、不想污染目标会话的人类用户发言记录，或刻意以低权重外部通知避免覆盖目标会话中原有人类指令时，可选用 `as_user=false`（插件的自动回传同样固定采用此模式）。
 - **自动抓取结果并回传主控会话（默认 `auto_reply=true`）**：
   - 非阻塞入队：主控会话发完即可结束当前轮次，等待目标跑完后由 Sidecar 自动唤醒汇报，无需循环轮询或 `sleep`。
   - **完整回复还原**：自动通过同目录 `transcript_full.jsonl` 还原被宿主截断的长回复，并将完整正文落盘至 `~/.gemini/antigravity/agy-chat-control/replies/<message_id>.md`。
