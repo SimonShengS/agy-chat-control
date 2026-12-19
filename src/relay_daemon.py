@@ -159,6 +159,7 @@ def default_subprocess_runner(argv: list[str], timeout: float) -> subprocess.Com
         errors="replace",
         timeout=timeout,
         shell=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
 

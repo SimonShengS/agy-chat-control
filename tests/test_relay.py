@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 if str(SRC_DIR) not in sys.path:
@@ -20,7 +21,12 @@ if str(SRC_DIR) not in sys.path:
 from config import AgentApiCommand, _extract_native_from_batch, check_cmdline_length
 import host_inspect
 from mcp_server import DEFAULT_PROTOCOL_VERSION, MCPStdioServer, RelayToolService
-from relay_daemon import RelayDaemon, build_agentapi_send_argv, parse_agentapi_send_response
+from relay_daemon import (
+    RelayDaemon,
+    build_agentapi_send_argv,
+    default_subprocess_runner,
+    parse_agentapi_send_response,
+)
 from store import InstanceLock, RelayStore, format_callback_marker, format_outbound_marker
 
 
@@ -1214,6 +1220,20 @@ class ChatRelayTests(unittest.TestCase):
             r_ca["id"], new_status="completed", enqueue_callback=False, keep_occupied=False, ts_ms=clock.get_wall_ms()
         ))
         self.assertIsNotNone(self.store.claim_callback_sending(r_ab["id"], "[cb]", "text", 0, ts_ms=clock.get_wall_ms()))
+
+    def test_default_subprocess_runner_sets_create_no_window(self) -> None:
+        expected_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        fake_proc = subprocess.CompletedProcess(["agentapi"], 0, stdout="{}", stderr="")
+        with mock.patch("relay_daemon.subprocess.run", return_value=fake_proc) as mocked_run:
+            res = default_subprocess_runner(["C:/antigravity/language_server.exe", "agentapi"], 30.0)
+        self.assertIs(res, fake_proc)
+        mocked_run.assert_called_once()
+        _, kwargs = mocked_run.call_args
+        self.assertFalse(kwargs["shell"])
+        self.assertEqual(kwargs["creationflags"], expected_flags)
+        if os.name == "nt":
+            self.assertEqual(kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+            self.assertNotEqual(kwargs["creationflags"], 0)
 
 
 if __name__ == "__main__":
