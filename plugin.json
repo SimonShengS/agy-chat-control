@@ -3,6 +3,7 @@
   "displayName": "AGY Chat Control",
   "version": "0.1.0",
   "description": "Use one Antigravity App conversation as a master controller to send messages to other conversations (with --as-user toggle and same-project guardrail) and automatically receive their replies back via a local sidecar.",
+  "logo": "assets/logo.png",
   "suggestedPrompts": [
     "List conversations in this project using agy-chat-control",
     "Send a task to another conversation and automatically report its reply back here"

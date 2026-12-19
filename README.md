@@ -1,4 +1,8 @@
-# agy-chat-control
+<p align="center">
+  <img src="assets/logo.png" width="128" height="128" alt="agy-chat-control logo" />
+</p>
+
+<h1 align="center">agy-chat-control</h1>
 
 > **Turn one Google Antigravity App conversation into a master controller that can drive other existing conversations and automatically collect their replies.**
 >

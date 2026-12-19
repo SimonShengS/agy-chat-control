@@ -14,6 +14,7 @@ DEFAULT_DEST = Path.home() / ".gemini" / "config" / "plugins" / "agy-chat-contro
 SYNC_ITEMS = (
     "plugin.json",
     "mcp_config.json",
+    "assets",
     "sidecars",
     "skills",
     "src",
