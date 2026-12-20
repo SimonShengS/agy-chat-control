@@ -12,12 +12,15 @@ import uuid
 
 from config import (
     DEFAULT_CALLBACK_TIMEOUT_SEC,
+    DEFAULT_QUEUE_TIMEOUT_SEC,
     DEFAULT_REPLY_MAX_CHARS,
     DEFAULT_TIMEOUT_SEC,
     HEARTBEAT_STALE_SEC,
+    get_callback_timeout_sec,
     get_db_path,
     get_lock_path,
     get_max_hops,
+    get_queue_timeout_sec,
     get_rate_limit_max_sends,
     get_rate_limit_window_sec,
     get_replies_dir,
@@ -27,6 +30,7 @@ from config import (
 TERMINAL_STATUSES = frozenset(
     {"delivered", "completed", "ambiguous", "no_reply", "timed_out", "failed", "delivery_unknown", "cancelled"}
 )
+RETRYABLE_CALLBACK_PRIMARY_STATUSES = frozenset({"completed", "ambiguous", "no_reply", "timed_out"})
 
 
 def now_ms() -> int:
@@ -41,9 +45,25 @@ def format_callback_marker(relay_id: str) -> str:
     return f"[agy-chat-control cb={relay_id}]"
 
 
-def build_outbound_wire_text(relay_id: str, raw_message: str) -> tuple[str, str]:
+def format_completion_marker(relay_id: str) -> str:
+    return f"[agy-chat-control done={relay_id}]"
+
+
+def build_outbound_wire_text(
+    relay_id: str, raw_message: str, *, require_completion_marker: bool = False
+) -> tuple[str, str, str]:
+    """Return (outbound_marker, completion_marker, outbound_wire_text)."""
     marker = format_outbound_marker(relay_id)
-    return marker, f"{marker}\n{raw_message}"
+    if not require_completion_marker:
+        return marker, "", f"{marker}\n{raw_message}"
+    done_marker = format_completion_marker(relay_id)
+    wire = (
+        f"{marker}\n{raw_message}\n\n"
+        f"[agy-chat-control completion contract]: When the entire task (including any background commands, "
+        f"subagents, or external dispatches) is truly finished, place `{done_marker}` alone on the final line "
+        f"of your closing reply. Do not output this marker in intermediate progress updates."
+    )
+    return marker, done_marker, wire
 
 
 class InstanceLock:
@@ -128,7 +148,13 @@ CREATE TABLE IF NOT EXISTS relays (
     title TEXT NOT NULL DEFAULT '',
     auto_reply INTEGER NOT NULL DEFAULT 1,
     timeout_sec INTEGER NOT NULL DEFAULT 600,
-    callback_timeout_sec INTEGER NOT NULL DEFAULT 600,
+    callback_timeout_sec INTEGER NOT NULL DEFAULT 1800,
+    callback_retry_timeout_sec INTEGER,
+    queue_timeout_sec INTEGER NOT NULL DEFAULT 1800,
+    if_target_busy TEXT NOT NULL DEFAULT 'queue',
+    require_completion_marker INTEGER NOT NULL DEFAULT 0,
+    completion_marker TEXT NOT NULL DEFAULT '',
+    idle_grace_sec INTEGER,
     reply_max_chars INTEGER NOT NULL DEFAULT 4000,
 
     raw_message TEXT NOT NULL,
@@ -159,6 +185,7 @@ CREATE TABLE IF NOT EXISTS relays (
     send_attempted_ms INTEGER NOT NULL DEFAULT 0,
     accepted_ms INTEGER NOT NULL DEFAULT 0,
     completed_ms INTEGER NOT NULL DEFAULT 0,
+    callback_pending_since_ms INTEGER NOT NULL DEFAULT 0,
     callback_attempted_ms INTEGER NOT NULL DEFAULT 0,
     callback_accepted_ms INTEGER NOT NULL DEFAULT 0,
 
@@ -189,6 +216,13 @@ _MIGRATIONS = (
     ("callback_occupied", "ALTER TABLE relays ADD COLUMN callback_occupied INTEGER NOT NULL DEFAULT 0"),
     ("callback_baseline_step", "ALTER TABLE relays ADD COLUMN callback_baseline_step INTEGER NOT NULL DEFAULT -1"),
     ("callback_saw_running", "ALTER TABLE relays ADD COLUMN callback_saw_running INTEGER NOT NULL DEFAULT 0"),
+    ("queue_timeout_sec", "ALTER TABLE relays ADD COLUMN queue_timeout_sec INTEGER NOT NULL DEFAULT 1800"),
+    ("if_target_busy", "ALTER TABLE relays ADD COLUMN if_target_busy TEXT NOT NULL DEFAULT 'queue'"),
+    ("require_completion_marker", "ALTER TABLE relays ADD COLUMN require_completion_marker INTEGER NOT NULL DEFAULT 0"),
+    ("completion_marker", "ALTER TABLE relays ADD COLUMN completion_marker TEXT NOT NULL DEFAULT ''"),
+    ("idle_grace_sec", "ALTER TABLE relays ADD COLUMN idle_grace_sec INTEGER"),
+    ("callback_pending_since_ms", "ALTER TABLE relays ADD COLUMN callback_pending_since_ms INTEGER NOT NULL DEFAULT 0"),
+    ("callback_retry_timeout_sec", "ALTER TABLE relays ADD COLUMN callback_retry_timeout_sec INTEGER"),
 )
 
 
@@ -306,7 +340,7 @@ class RelayStore:
 
     @staticmethod
     def _is_recipient_occupied(con: sqlite3.Connection, recipient_id: str) -> bool:
-        """Symmetric unified occupancy across outbound targets AND callback recipients (P0-2)."""
+        """Symmetric unified occupancy across outbound targets AND callback recipients."""
         row = con.execute(
             """SELECT 1 FROM relays
                WHERE (to_id = ? AND (target_occupied = 1 OR status IN ('sending', 'waiting_reply')))
@@ -316,9 +350,45 @@ class RelayStore:
         ).fetchone()
         return row is not None
 
+    @staticmethod
+    def _has_queued_for_target(con: sqlite3.Connection, target_id: str) -> bool:
+        row = con.execute(
+            "SELECT 1 FROM relays WHERE to_id = ? AND status = 'queued' LIMIT 1",
+            (target_id,),
+        ).fetchone()
+        return row is not None
+
     def is_recipient_occupied(self, recipient_id: str) -> bool:
         with self._tx(write=False) as con:
             return self._is_recipient_occupied(con, recipient_id)
+
+    def get_known_callback_ids_for_owner(self, owner_id: str) -> set[str]:
+        """Return relay IDs owned by owner_id that have or had callback notifications."""
+        with self._tx(write=False) as con:
+            rows = con.execute(
+                "SELECT id FROM relays WHERE from_id = ? AND callback_status != 'none'",
+                (owner_id,),
+            ).fetchall()
+            return {str(r["id"]) for r in rows}
+
+    def get_latest_relays_for_targets(
+        self, from_id: str, target_ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Single batched lookup of latest relay owned by from_id for each target_id."""
+        unique_ids = [tid.strip() for tid in dict.fromkeys(target_ids) if tid and tid.strip()]
+        if not unique_ids:
+            return {}
+        placeholders = ",".join("?" for _ in unique_ids)
+        sql = f"""SELECT * FROM relays
+                  WHERE from_id = ? AND to_id IN ({placeholders})
+                  ORDER BY created_ms DESC, rowid DESC"""
+        latest: dict[str, dict[str, Any]] = {}
+        with self._tx(write=False) as con:
+            for row in con.execute(sql, [from_id, *unique_ids]):
+                tid = str(row["to_id"])
+                if tid not in latest:
+                    latest[tid] = dict(row)
+        return latest
 
     def enqueue_relay(
         self,
@@ -334,19 +404,32 @@ class RelayStore:
         title: str = "",
         auto_reply: bool = True,
         timeout_sec: int = DEFAULT_TIMEOUT_SEC,
-        callback_timeout_sec: int = DEFAULT_CALLBACK_TIMEOUT_SEC,
+        callback_timeout_sec: int | None = None,
+        queue_timeout_sec: int | None = None,
+        if_target_busy: str = "queue",
+        require_completion_marker: bool = False,
+        idle_grace_sec: int | None = None,
         reply_max_chars: int = DEFAULT_REPLY_MAX_CHARS,
         request_id: str = "",
         parent_message_id: str = "",
+        host_busy_reasons: list[str] | None = None,
         max_hops: int | None = None,
         rate_window_sec: int | None = None,
         rate_max_sends: int | None = None,
         ts_ms: int | None = None,
-    ) -> tuple[dict[str, Any], bool, int]:
-        """Atomically enqueue a relay with strict request_id conflict check (P1-3), hop budget, and rate limit (P1-5)."""
+    ) -> tuple[dict[str, Any] | None, bool, int, list[str]]:
+        """Atomically enqueue a relay with strict idempotency, busy-policy, hop budget, and pair rate limit.
+
+        Returns (row_dict_or_None_if_rejected_busy, deduplicated, queue_position, busy_reasons).
+        """
         now = ts_ms if ts_ms is not None else now_ms()
         req_id = (request_id or "").strip()
         parent_id = (parent_message_id or "").strip()
+        cb_timeout = (
+            int(callback_timeout_sec) if callback_timeout_sec is not None else get_callback_timeout_sec()
+        )
+        q_timeout = int(queue_timeout_sec) if queue_timeout_sec is not None else get_queue_timeout_sec()
+        busy_policy = (if_target_busy or "queue").strip()
         hop_cap = max_hops if max_hops is not None else get_max_hops()
         win_sec = rate_window_sec if rate_window_sec is not None else get_rate_limit_window_sec()
         max_sends = rate_max_sends if rate_max_sends is not None else get_rate_limit_max_sends()
@@ -358,7 +441,6 @@ class RelayStore:
                     (from_id, req_id),
                 ).fetchone()
                 if dup is not None:
-                    # P1-3 & P2: verify full semantic equality on idempotency key reuse
                     same_semantics = (
                         str(dup["to_id"]) == to_id
                         and str(dup["raw_message"]) == raw_message
@@ -369,6 +451,11 @@ class RelayStore:
                         and bool(int(dup["cross_project"])) == bool(cross_project)
                         and str(dup["parent_message_id"]) == parent_id
                         and int(dup["timeout_sec"]) == int(timeout_sec)
+                        and int(dup["callback_timeout_sec"]) == cb_timeout
+                        and int(dup["queue_timeout_sec"]) == q_timeout
+                        and str(dup["if_target_busy"]) == busy_policy
+                        and bool(int(dup["require_completion_marker"])) == bool(require_completion_marker)
+                        and dup["idle_grace_sec"] == idle_grace_sec
                         and int(dup["reply_max_chars"]) == int(reply_max_chars)
                     )
                     if not same_semantics:
@@ -377,7 +464,17 @@ class RelayStore:
                             f"(existing message_id={dup['id']}). Use a fresh request_id."
                         )
                     pos = self._queue_position(con, str(dup["to_id"]), str(dup["id"]))
-                    return dict(dup), True, pos
+                    return dict(dup), True, pos, []
+
+            if busy_policy == "reject":
+                reasons = list(host_busy_reasons or [])
+                if self._is_recipient_occupied(con, to_id):
+                    reasons.append("relay_occupied")
+                if self._has_queued_for_target(con, to_id):
+                    reasons.append("relay_queued")
+                if reasons:
+                    # Do NOT insert row and do NOT consume pair rate limit!
+                    return None, False, 0, reasons
 
             chain_id = uuid.uuid4().hex[:16]
             hop_count = 1
@@ -394,7 +491,6 @@ class RelayStore:
                         f"Relay hop limit exceeded ({hop_count} > {hop_cap}) for chain {chain_id}"
                     )
 
-            # P1-5: only exclude relays cancelled BEFORE any send attempt (send_attempted_ms == 0)
             cutoff_ms = now - (win_sec * 1000)
             recent_count = int(
                 con.execute(
@@ -410,15 +506,19 @@ class RelayStore:
                 )
 
             relay_id = uuid.uuid4().hex[:16]
-            marker, wire_text = build_outbound_wire_text(relay_id, raw_message)
+            marker, done_marker, wire_text = build_outbound_wire_text(
+                relay_id, raw_message, require_completion_marker=require_completion_marker
+            )
             con.execute(
                 """INSERT INTO relays(
                     id, request_id, chain_id, parent_message_id, hop_count,
                     from_id, to_id, from_project_id, to_project_id, cross_project,
-                    as_user, model, title, auto_reply, timeout_sec, callback_timeout_sec, reply_max_chars,
+                    as_user, model, title, auto_reply, timeout_sec, callback_timeout_sec,
+                    queue_timeout_sec, if_target_busy, require_completion_marker,
+                    completion_marker, idle_grace_sec, reply_max_chars,
                     raw_message, outbound_marker, outbound_wire_text,
                     status, callback_status, target_occupied, callback_occupied, created_ms, updated_ms
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     relay_id,
                     req_id,
@@ -435,7 +535,12 @@ class RelayStore:
                     title,
                     1 if auto_reply else 0,
                     int(timeout_sec),
-                    int(callback_timeout_sec),
+                    cb_timeout,
+                    q_timeout,
+                    busy_policy,
+                    1 if require_completion_marker else 0,
+                    done_marker,
+                    idle_grace_sec,
                     int(reply_max_chars),
                     raw_message,
                     marker,
@@ -450,7 +555,7 @@ class RelayStore:
             )
             row = con.execute("SELECT * FROM relays WHERE id = ?", (relay_id,)).fetchone()
             pos = self._queue_position(con, to_id, relay_id)
-            return dict(row), False, pos
+            return dict(row), False, pos, []
 
     @staticmethod
     def _queue_position(con: sqlite3.Connection, to_id: str, relay_id: str) -> int:
@@ -505,7 +610,6 @@ class RelayStore:
                     (now, message_id, from_id),
                 ).rowcount
             elif status == "waiting_reply":
-                # Keep target_occupied=1 until Sidecar confirms target consumed & drained safely!
                 updated = con.execute(
                     """UPDATE relays
                        SET status = 'cancelled', callback_status = 'none',
@@ -517,6 +621,60 @@ class RelayStore:
                 return False, f"cannot_cancel_in_status:{status}", dict(row)
             fresh = con.execute("SELECT * FROM relays WHERE id = ?", (message_id,)).fetchone()
             return (updated == 1), ("cancelled" if updated == 1 else "race_lost"), (dict(fresh) if fresh else None)
+
+    def retry_callback(
+        self,
+        from_id: str,
+        message_id: str,
+        *,
+        callback_timeout_sec: int | None = None,
+        ts_ms: int | None = None,
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Safely re-queue a failed callback ONLY if it was never attempted (callback_attempted_ms == 0).
+
+        Strictly refuses accepted/sending/unknown or already-attempted callbacks; preserves
+        primary status, completed_ms, reply_file, and reply_preview.
+        """
+        now = ts_ms if ts_ms is not None else now_ms()
+        with self._tx(write=True) as con:
+            row = con.execute(
+                "SELECT * FROM relays WHERE id = ? AND from_id = ?", (message_id, from_id)
+            ).fetchone()
+            if row is None:
+                return False, "not_found", None
+            status = str(row["status"])
+            cb_status = str(row["callback_status"])
+            cb_attempted = int(row["callback_attempted_ms"] or 0)
+            if status not in RETRYABLE_CALLBACK_PRIMARY_STATUSES:
+                return False, f"primary_status_not_retryable:{status}", dict(row)
+            if cb_status != "failed":
+                return False, f"callback_status_not_failed:{cb_status}", dict(row)
+            if cb_attempted != 0:
+                return False, "callback_already_attempted_cannot_retry", dict(row)
+
+            err_text = str(row["error"] or "")
+            if "callback_delivery_timeout_origin_busy" not in err_text:
+                return False, f"callback_failure_not_retryable:{err_text}", dict(row)
+
+            # Remove only the retryable timeout error token while preserving any primary error
+            parts = [p.strip() for p in err_text.split(";") if p.strip() and p.strip() != "callback_delivery_timeout_origin_busy"]
+            cleaned_error = "; ".join(parts)
+            # Keep original callback_timeout_sec immutable so (from_id, request_id) idempotency never drifts
+            retry_cb_timeout = int(callback_timeout_sec) if callback_timeout_sec is not None else None
+            updated = con.execute(
+                """UPDATE relays
+                   SET callback_status = 'pending',
+                       callback_pending_since_ms = ?,
+                       callback_retry_timeout_sec = ?,
+                       error = ?,
+                       updated_ms = ?
+                   WHERE id = ? AND from_id = ?
+                     AND callback_status = 'failed'
+                     AND callback_attempted_ms = 0""",
+                (now, retry_cb_timeout, cleaned_error, now, message_id, from_id),
+            ).rowcount
+            fresh = con.execute("SELECT * FROM relays WHERE id = ?", (message_id,)).fetchone()
+            return (updated == 1), ("requeued" if updated == 1 else "race_lost"), (dict(fresh) if fresh else None)
 
     # --- Sidecar daemon queries & atomic conditional transitions ---
 
@@ -574,7 +732,9 @@ class RelayStore:
             return [
                 dict(r)
                 for r in con.execute(
-                    "SELECT * FROM relays WHERE callback_status = 'pending' ORDER BY completed_ms, updated_ms, rowid"
+                    """SELECT * FROM relays
+                       WHERE callback_status = 'pending'
+                       ORDER BY CASE WHEN callback_pending_since_ms > 0 THEN callback_pending_since_ms ELSE completed_ms END, rowid"""
                 )
             ]
 
@@ -641,14 +801,15 @@ class RelayStore:
         now = ts_ms if ts_ms is not None else now_ms()
         occ = 0 if release_occupancy else 1
         cb = "pending" if enqueue_callback else "none"
+        cb_since = now if enqueue_callback else 0
         with self._tx(write=True) as con:
             return (
                 con.execute(
                     """UPDATE relays
                        SET status = ?, target_occupied = ?, callback_status = ?,
-                           error = ?, completed_ms = ?, updated_ms = ?
+                           callback_pending_since_ms = ?, error = ?, completed_ms = ?, updated_ms = ?
                        WHERE id = ? AND status = ?""",
-                    (new_status, occ, cb, error, now, now, relay_id, expected_status),
+                    (new_status, occ, cb, cb_since, error, now, now, relay_id, expected_status),
                 ).rowcount
                 == 1
             )
@@ -709,6 +870,7 @@ class RelayStore:
     ) -> bool:
         now = ts_ms if ts_ms is not None else now_ms()
         cb_status = "pending" if enqueue_callback else "none"
+        cb_since = now if enqueue_callback else 0
         occ = 1 if keep_occupied else 0
         with self._tx(write=True) as con:
             return (
@@ -716,6 +878,7 @@ class RelayStore:
                     """UPDATE relays
                        SET status = ?,
                            callback_status = ?,
+                           callback_pending_since_ms = ?,
                            target_occupied = ?,
                            input_step_index = COALESCE(?, input_step_index),
                            reply_step_index = ?,
@@ -732,6 +895,7 @@ class RelayStore:
                     (
                         new_status,
                         cb_status,
+                        cb_since,
                         occ,
                         input_step_index,
                         reply_step_index,

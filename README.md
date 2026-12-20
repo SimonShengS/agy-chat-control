@@ -39,11 +39,12 @@ When you maintain multiple specialized long-lived conversations in a project (e.
   - **Prompt-injection boundary**: Callbacks are always delivered back to the master conversation as a `SYSTEM_MESSAGE` (never `--as-user`), wrapping target title and reply excerpt inside explicit `<<<BEGIN_UNTRUSTED_RELAY_REPLY>>>` ... `<<<END_UNTRUSTED_RELAY_REPLY>>>` markers.
 - **Production-Grade Reliability & Guardrails**:
   - **Default same-project isolation**: Blocks cross-project sends (and empty `project_id`) unless `allow_cross_project=true` is explicitly passed; re-verifies project scope fail-closed before outbound delivery and callback.
-  - **Competing-input attribution (`ambiguous` protection)**: Injects a leading `[agy-chat-control req=<id>]` correlation marker and refuses to misattribute a reply if a human interrupts the target conversation concurrently.
+  - **Async-aware attribution (`InputKind` classifier + completion markers)**: Distinguishes internal host notices (`sender=system` restart notices, `sender=<cid>/task-*` background commands/timers, verified child subagents, `SYSTEM_SDK`, Monitor events) from genuinely competing external inputs (`USER_INPUT` or other conversations). For multi-turn async workflows, `require_completion_marker=true` appends a unique final-line marker (`[agy-chat-control done=<id>]`) so intermediate progress replies never close the relay prematurely.
+  - **Batch orchestration & observability**: Supports per-request `queue_timeout_sec` / `callback_timeout_sec` (default `1800s`, up to `7200s`), `if_target_busy="reject"`, safe `retry_callback` for unattempted callback timeouts, and batch read-only probing of up to 30 conversations via `peek_conversations`.
   - **Symmetric per-recipient serialization & non-blocking Sidecar**: Serializes both outbound requests and inbound callbacks per actual recipient conversation, drains occupancy safely after completion/cancellation/timeout, and runs CLI calls on a bounded worker pool so slow calls never block heartbeats or other conversations.
   - **Bidirectional crash recovery (zero auto-resend)**: Reconciles interrupted sends/callbacks against Sidecar `events/*.json` and recipient transcripts; unconfirmed deliveries transition to `delivery_unknown` / `callback_status=unknown` rather than blindly re-executing tasks.
-  - **Anti-loop & idempotency**: Server-managed `parent_message_id` hop limit (`max_hops=2`), sliding-window pair rate limit, and `(from_id, request_id)` semantic conflict detection.
-  - **Windows native execution**: Resolves and invokes `language_server.exe agentapi` directly with `shell=False` (avoiding `agentapi.bat` / `cmd.exe` 8,191-char limit and quoting hazards).
+  - **Anti-loop & idempotency**: Server-managed `parent_message_id` hop limit (`max_hops=2`), per-pair rate limit (`10/300s` per `(from_id, to_id)`, allowing 16+ parallel worker fan-out), and `(from_id, request_id)` semantic conflict detection.
+  - **Windows native execution**: Resolves and invokes `language_server.exe agentapi` directly with `shell=False` and `CREATE_NO_WINDOW` (avoiding `agentapi.bat` / `cmd.exe` 8,191-char limit, quoting hazards, and console window flashes).
 
 ### Architecture
 
@@ -86,14 +87,16 @@ python scripts/sync_plugin.py
    > *"Check `agy-chat-control` status and list conversations in this project."*
 3. You should see `sidecar.alive: true` and the list of same-project conversations.
 
-### MCP Tools Reference
+### MCP Tools Reference (6 Tools)
 
 | Tool | Purpose | Key Parameters |
 |---|---|---|
 | `list_conversations` | Discover candidate target conversations | `from_conversation_id` *(req)*, `query`, `include_cross_project=false`, `include_subagents=false`, `include_archived=false`, `limit=20` |
-| `send_to_conversation` | Queue a message to another conversation (non-blocking) | `from_conversation_id` *(req)*, `to_conversation_id` *(req)*, `message` *(req)*, `as_user=true`, `model=""`, `title=""`, `auto_reply=true`, `allow_cross_project=false`, `timeout_sec=600`, `reply_max_chars=4000`, `request_id=""`, `parent_message_id=""` |
+| `send_to_conversation` | Queue a message to another conversation (non-blocking) | `from_conversation_id` *(req)*, `to_conversation_id` *(req)*, `message` *(req)*, `as_user=true`, `model=""`, `title=""`, `auto_reply=true`, `require_completion_marker=false`, `idle_grace_sec`, `allow_cross_project=false`, `timeout_sec=600`, `callback_timeout_sec=1800`, `queue_timeout_sec=1800`, `if_target_busy="queue"`, `reply_max_chars=4000`, `request_id=""`, `parent_message_id=""` |
 | `get_relay_status` | Inspect relay status, callback status, reply & Sidecar health | `from_conversation_id` *(req)*, `message_id=""`, `include_full_reply=false`, `limit=10` |
 | `cancel_relay` | Cancel a queued relay or stop waiting for reply callback | `from_conversation_id` *(req)*, `message_id` *(req)* |
+| `retry_callback` | Safely re-queue an unattempted timed-out callback | `from_conversation_id` *(req)*, `message_id` *(req)*, `callback_timeout_sec` |
+| `peek_conversations` | Batch read-only probe of up to 30 conversations (status, latest reply preview & relay state) | `from_conversation_id` *(req)*, `conversation_ids` *(req)*, `include_last_reply=true`, `last_reply_max_chars=800`, `allow_cross_project=false` |
 
 ### Usage Examples (Master Controller Prompts)
 
@@ -110,7 +113,8 @@ python scripts/sync_plugin.py
 |---|---|---|
 | `AGY_CHAT_CONTROL_DATA_DIR` | `~/.gemini/antigravity/agy-chat-control` | Shared SQLite DB & reply archive directory |
 | `AGY_CHAT_CONTROL_MAX_HOPS` | `2` | Maximum chained relay hops via `parent_message_id` |
-| `AGY_CHAT_CONTROL_QUEUE_TIMEOUT_SEC` | `1800` | Max seconds a queued relay waits for a busy target |
+| `AGY_CHAT_CONTROL_QUEUE_TIMEOUT_SEC` | `1800` | Default max seconds a queued relay waits for a busy target (`30..7200`) |
+| `AGY_CHAT_CONTROL_CALLBACK_TIMEOUT_SEC` | `1800` | Default max seconds a pending callback waits for an idle origin (`30..7200`) |
 | `AGY_CHAT_CONTROL_RATE_LIMIT_WINDOW_SEC` | `300` | Sliding rate-limit window per `(from_id, to_id)` |
 | `AGY_CHAT_CONTROL_RATE_LIMIT_MAX_SENDS` | `10` | Max sends per pair within the rate-limit window |
 
@@ -150,11 +154,12 @@ python scripts/sync_plugin.py
   - **抗提示注入边界**：自动回传固定以 `SYSTEM_MESSAGE` 发回主控会话（绝不使用 `--as-user` 伪造用户气泡），并将目标标题与回复摘要统一包裹在 `<<<BEGIN_UNTRUSTED_RELAY_REPLY>>>` ... `<<<END_UNTRUSTED_RELAY_REPLY>>>` 不可信数据边界内。
 - **工程级可靠性与安全护栏**：
   - **默认同项目隔离**：默认只允许同 Project 内通信（两端 `project_id` 均为空时也会拒绝），跨项目需显式传 `allow_cross_project=true`；投递与回传前均执行 fail-closed 二次项目复核。
-  - **竞争输入归属保护（防人类插话误归属）**：每条出站消息头部注入唯一 `[agy-chat-control req=<id>]` 标记；若投递前后存在未完成的人类插入输入或转录损坏，自动判定 `ambiguous` 绝不回传错误正文。
+  - **异步多轮归属保护（统一消息分类器 + 显式完成信标）**：严格区分宿主内部事件（重启 `[Notice]`、`sender=<cid>/task-*` 后台命令/定时器、经父子核验的 Subagent 回信、`SYSTEM_SDK`、Monitor 事件）与真正竞争的外部输入；长周期多轮任务可开启 `require_completion_marker=true`（服务端自动派生末行完成信标 `[agy-chat-control done=<id>]`），彻底避免中间进度播报过早结单。
+  - **大规模主控编排与批量探针**：支持请求级 `queue_timeout_sec` / `callback_timeout_sec`（默认 `1800s`，上限 `7200s`）、`if_target_busy="reject"`、未尝试超时回调的安全补投 `retry_callback`，以及一次批量巡检最多 30 个会话实时状态与最新回复摘要的 `peek_conversations`。
   - **按实际接收方统一串行 + 非阻塞 Sidecar**：出站请求与自动回传按实际接收会话统一排队占用，并在完成后/取消/超时后走安全 drain 释放；CLI 调用运行在有界线程池中，单个慢调用不会阻塞心跳或其他会话。
   - **双向崩溃恢复（未知绝不重发）**：重启时结合 Sidecar `events/*.json` 与双方转录对账，无法证明是否受理时落入 `delivery_unknown` / `callback_status=unknown`，防止重复执行真实操作。
-  - **防死循环与幂等去重**：服务端沿 `parent_message_id` 强制跳数上限（默认 `max_hops=2`）、滑动窗口频控，以及 `(from_id, request_id)` 语义冲突检测。
-  - **Windows 原生调用**：直接解析并 `shell=False` 调用 `language_server.exe agentapi`，彻底绕开 `agentapi.bat` / `cmd.exe` 的 8191 字符限制与转义坑。
+  - **防死循环与幂等去重**：服务端沿 `parent_message_id` 强制跳数上限（默认 `max_hops=2`）、按 `(from_id, to_id)` 配对限流（天然支持 16 路并发扇出），以及 `(from_id, request_id)` 语义冲突检测。
+  - **Windows 原生无黑窗调用**：直接解析并 `shell=False` + `CREATE_NO_WINDOW` 调用 `language_server.exe agentapi`，彻底绕开 `agentapi.bat` / `cmd.exe` 的 8191 字符限制、转义坑与黑窗闪现。
 
 ### 安装与部署
 
@@ -180,14 +185,16 @@ python scripts/sync_plugin.py
    > 「用 `agy-chat-control` 查一下 Sidecar 状态，并列出当前项目下的会话」
 3. 返回 `sidecar.alive: true` 及同项目会话列表即说明全部就绪。
 
-### MCP 工具一览（4 个精简工具）
+### MCP 工具一览（6 个工具）
 
 | 工具名 | 作用 | 核心参数 |
 |---|---|---|
 | `list_conversations` | 发现可发送的目标会话 | `from_conversation_id`（必填）, `query`, `include_cross_project=false`, `include_subagents=false`, `include_archived=false`, `limit=20` |
-| `send_to_conversation` | 向目标会话入队发消息（非阻塞） | `from_conversation_id`（必填）, `to_conversation_id`（必填）, `message`（必填）, `as_user=true`, `model=""`, `title=""`, `auto_reply=true`, `allow_cross_project=false`, `timeout_sec=600`, `reply_max_chars=4000`, `request_id=""`, `parent_message_id=""` |
+| `send_to_conversation` | 向目标会话入队发消息（非阻塞） | `from_conversation_id`（必填）, `to_conversation_id`（必填）, `message`（必填）, `as_user=true`, `model=""`, `title=""`, `auto_reply=true`, `require_completion_marker=false`, `idle_grace_sec`, `allow_cross_project=false`, `timeout_sec=600`, `callback_timeout_sec=1800`, `queue_timeout_sec=1800`, `if_target_busy="queue"`, `reply_max_chars=4000`, `request_id=""`, `parent_message_id=""` |
 | `get_relay_status` | 查询投递/回传状态、完整回复与 Sidecar 健康度 | `from_conversation_id`（必填）, `message_id=""`, `include_full_reply=false`, `limit=10` |
 | `cancel_relay` | 撤回未投递的排队消息，或停止继续监听回传 | `from_conversation_id`（必填）, `message_id`（必填） |
+| `retry_callback` | 安全补投因主控繁忙而未尝试即超时的回调 | `from_conversation_id`（必填）, `message_id`（必填）, `callback_timeout_sec` |
+| `peek_conversations` | 批量只读探针（最多 30 个会话），一次查状态、最新回复摘要与关联 relay | `from_conversation_id`（必填）, `conversation_ids`（必填）, `include_last_reply=true`, `last_reply_max_chars=800`, `allow_cross_project=false` |
 
 ### 典型使用方式（主控会话示例）
 
@@ -204,7 +211,8 @@ python scripts/sync_plugin.py
 |---|---|---|
 | `AGY_CHAT_CONTROL_DATA_DIR` | `~/.gemini/antigravity/agy-chat-control` | SQLite 队列与回复存档共享目录 |
 | `AGY_CHAT_CONTROL_MAX_HOPS` | `2` | 通过 `parent_message_id` 级联发送的最大跳数 |
-| `AGY_CHAT_CONTROL_QUEUE_TIMEOUT_SEC` | `1800` | 目标持续忙碌时的最大排队等待秒数 |
+| `AGY_CHAT_CONTROL_QUEUE_TIMEOUT_SEC` | `1800` | 目标持续忙碌时的默认排队等待秒数（`30..7200`） |
+| `AGY_CHAT_CONTROL_CALLBACK_TIMEOUT_SEC` | `1800` | 回传等待主控空闲的默认超时秒数（`30..7200`） |
 | `AGY_CHAT_CONTROL_RATE_LIMIT_WINDOW_SEC` | `300` | 单对 `(from_id, to_id)` 频控滑动窗口（秒） |
 | `AGY_CHAT_CONTROL_RATE_LIMIT_MAX_SENDS` | `10` | 窗口内允许的最大发送次数 |
 

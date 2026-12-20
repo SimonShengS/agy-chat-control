@@ -1,4 +1,4 @@
-"""Antigravity App Sidecar daemon for agy-chat-control (non-blocking, symmetric occupancy)."""
+"""Antigravity App Sidecar daemon for agy-chat-control (non-blocking, symmetric occupancy, async-aware)."""
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -30,6 +30,7 @@ from config import (
     AgentApiCommand,
     check_cmdline_length,
     get_app_data_dir,
+    get_callback_timeout_sec,
     get_data_dir,
     get_queue_timeout_sec,
     get_sidecar_events_dir,
@@ -63,7 +64,7 @@ def sanitize_untrusted_block(text: str, max_chars: int) -> tuple[str, bool]:
 def build_callback_wire_text(
     relay: dict[str, Any], target_title: str, reply_content: str | None = None
 ) -> tuple[str, str]:
-    """Build callback SYSTEM_MESSAGE keeping ALL untrusted content (incl. target title) inside the boundary (P1-6)."""
+    """Build callback SYSTEM_MESSAGE keeping ALL untrusted content (incl. target title) inside the boundary."""
     relay_id = str(relay["id"])
     marker = format_callback_marker(relay_id)
     status = str(relay["status"])
@@ -130,7 +131,7 @@ def build_agentapi_send_argv(
 
 
 def parse_agentapi_send_response(stdout: str, recipient_id: str, wire_text: str) -> tuple[bool, str]:
-    """Strictly validate JSON stdout returned by native agentapi send-message (P1-1)."""
+    """Strictly validate JSON stdout returned by native agentapi send-message."""
     try:
         data = json.loads(stdout)
     except ValueError as exc:
@@ -202,6 +203,7 @@ class RelayDaemon:
         self._last_heartbeat_mono: float = -1e9
         self._idle_since: dict[str, float] = {}
         self._transcript_stable: dict[str, tuple[int, float]] = {}
+        self._relay_activity_sig: dict[str, tuple[int | None, int | None, int | None]] = {}
 
     def _has_exec_capacity(self) -> bool:
         return len(self._in_flight) < self._max_workers
@@ -229,7 +231,7 @@ class RelayDaemon:
         return max(0.0, now_mono - prev[1])
 
     def _poll_in_flight_jobs(self) -> None:
-        """Harvest completed async CLI calls without blocking the main loop (P1-2)."""
+        """Harvest completed async CLI calls without blocking the main loop."""
         now = self.wall_ms()
         done_keys = [key for key, job in self._in_flight.items() if job.future.done()]
         for key in done_keys:
@@ -238,7 +240,6 @@ class RelayDaemon:
                 proc = job.future.result()
             except Exception as exc:
                 self._log(f"{job.direction} subprocess exception relay={job.relay_id}: {exc}")
-                # Leave in 'sending' for recovery pass to reconcile against events/transcript (no blind resend)
                 continue
 
             if job.direction == "outbound":
@@ -275,7 +276,6 @@ class RelayDaemon:
                 if not ok_resp:
                     self._log(f"Unconfirmed callback stdout relay={job.relay_id}: {resp_err}")
                     continue
-                # P0-2: keep callback_occupied=1 until origin consumes callback & drains to IDLE
                 self.store.mark_callback_result(
                     job.relay_id, "sending", "accepted", keep_occupied=True, ts_ms=now
                 )
@@ -284,7 +284,6 @@ class RelayDaemon:
     def _recover_sending_states(self) -> None:
         now = self.wall_ms()
 
-        # 1. Recover interrupted outbound deliveries (skip jobs actively running in this process)
         for relay in self.store.get_sending_outbounds():
             rid = str(relay["id"])
             if ("outbound", rid) in self._in_flight:
@@ -310,7 +309,6 @@ class RelayDaemon:
                 continue
             if now - attempted >= int(RECOVERY_GRACE_SEC * 1000):
                 self._log(f"Outbound relay={rid} unconfirmed after grace; marking delivery_unknown (no resend)")
-                # P0-2: keep target_occupied=1 until drain pass verifies safe idle/fallback
                 self.store.mark_outbound_terminal(
                     rid,
                     "sending",
@@ -320,7 +318,6 @@ class RelayDaemon:
                     ts_ms=now,
                 )
 
-        # 2. Recover interrupted callback deliveries
         for relay in self.store.get_sending_callbacks():
             rid = str(relay["id"])
             if ("callback", rid) in self._in_flight:
@@ -344,7 +341,6 @@ class RelayDaemon:
                 continue
             if now - attempted >= int(RECOVERY_GRACE_SEC * 1000):
                 self._log(f"Callback relay={rid} unconfirmed after grace; marking callback_status=unknown")
-                # P0-2: keep callback_occupied=1 until drain pass verifies safe idle/fallback
                 self.store.mark_callback_result(
                     rid,
                     "sending",
@@ -355,20 +351,19 @@ class RelayDaemon:
                 )
 
     def _drain_occupied_recipients(self) -> None:
-        """Symmetrically drain BOTH outbound target occupancy and callback recipient occupancy (P0-2)."""
+        """Symmetrically drain outbound target occupancy and callback occupancy, accounting for unresolved async tasks."""
         now = self.wall_ms()
 
-        # 1. Drain terminal outbound target occupancy
         for relay in self.store.get_occupied_terminal_targets():
             rid = str(relay["id"])
             to_id = str(relay["to_id"])
             to_lookup = host_inspect.lookup_conversation(to_id, self.app_data_dir)
             if to_lookup.state == "read_error":
-                # P0-4: never release occupancy on transient DB read error
                 continue
             if to_lookup.state == "not_found" or (to_lookup.info is not None and to_lookup.info.killed):
                 self.store.release_target_occupancy(rid, ts_ms=now)
                 self._transcript_stable.pop(rid, None)
+                self._relay_activity_sig.pop(rid, None)
                 continue
             assert to_lookup.info is not None
             to_info = to_lookup.info
@@ -393,6 +388,17 @@ class RelayDaemon:
                     self.store.record_input_step(rid, found_step, ts_ms=now)
                     consumed = True
 
+            has_async = host_inspect.has_unresolved_async_since(
+                to_id, int(relay["baseline_step_index"]), to_info.app_data_dir, self.app_data_dir
+            )
+            if has_async is None:
+                # Transcript unreadable/corrupted -> fail closed, retain occupancy
+                continue
+            if has_async:
+                # Confirmed unresolved async background task -> reset idle timer & never release occupancy
+                self._idle_since.pop(to_id, None)
+                continue
+
             idle_dur = self._observe_idle_duration(to_id, to_info)
             ref_ms = int(relay["accepted_ms"] or relay["send_attempted_ms"] or relay["updated_ms"] or 0)
             age_ms = now - ref_ms
@@ -400,11 +406,12 @@ class RelayDaemon:
             if consumed and idle_dur >= OCCUPANCY_RELEASE_IDLE_SEC:
                 self.store.release_target_occupancy(rid, ts_ms=now)
                 self._transcript_stable.pop(rid, None)
+                self._relay_activity_sig.pop(rid, None)
             elif age_ms >= int(OCCUPANCY_DRAIN_FALLBACK_SEC * 1000) and idle_dur >= OCCUPANCY_RELEASE_IDLE_SEC:
                 self.store.release_target_occupancy(rid, ts_ms=now)
                 self._transcript_stable.pop(rid, None)
+                self._relay_activity_sig.pop(rid, None)
 
-        # 2. Drain accepted/unknown callback recipient occupancy
         for relay in self.store.get_occupied_callbacks():
             rid = str(relay["id"])
             from_id = str(relay["from_id"])
@@ -436,6 +443,15 @@ class RelayDaemon:
                 if found_step is not None:
                     cb_consumed = True
 
+            cb_has_async = host_inspect.has_unresolved_async_since(
+                from_id, int(relay["callback_baseline_step"]), from_info.app_data_dir, self.app_data_dir
+            )
+            if cb_has_async is None:
+                continue
+            if cb_has_async:
+                self._idle_since.pop(from_id, None)
+                continue
+
             idle_dur = self._observe_idle_duration(from_id, from_info)
             ref_ms = int(relay["callback_accepted_ms"] or relay["callback_attempted_ms"] or relay["updated_ms"] or 0)
             age_ms = now - ref_ms
@@ -452,10 +468,14 @@ class RelayDaemon:
             to_id = str(relay["to_id"])
             accepted_ms = int(relay["accepted_ms"] or relay["updated_ms"])
             timeout_ms = int(relay["timeout_sec"] or 600) * 1000
-            to_lookup = host_inspect.lookup_conversation(to_id, self.app_data_dir)
+            req_marker = bool(int(relay["require_completion_marker"]))
+            comp_marker = str(relay["completion_marker"] or "")
+            custom_grace = relay["idle_grace_sec"]
+            reply_debounce = float(custom_grace) if custom_grace is not None else IDLE_DEBOUNCE_REPLY_SEC
+            no_reply_grace = float(custom_grace) if custom_grace is not None else NO_REPLY_IDLE_GRACE_SEC
 
+            to_lookup = host_inspect.lookup_conversation(to_id, self.app_data_dir)
             if to_lookup.state == "read_error":
-                # P0-4: transient DB failure must preserve waiting_reply and retry next tick
                 continue
             if to_lookup.state == "not_found" or (to_lookup.info is not None and to_lookup.info.killed):
                 self.store.finalize_waiting_reply(
@@ -467,6 +487,7 @@ class RelayDaemon:
                     ts_ms=now,
                 )
                 self._transcript_stable.pop(rid, None)
+                self._relay_activity_sig.pop(rid, None)
                 continue
             assert to_lookup.info is not None
             to_info = to_lookup.info
@@ -476,13 +497,15 @@ class RelayDaemon:
                     self.store.mark_saw_running(rid, ts_ms=now)
                 self._idle_since.pop(to_id, None)
 
-            idle_dur = self._observe_idle_duration(to_id, to_info)
+            known_cbs = self.store.get_known_callback_ids_for_owner(to_id)
             inspection = host_inspect.inspect_attributed_reply(
                 to_id,
                 int(relay["baseline_step_index"]),
                 str(relay["outbound_marker"]),
                 to_info.app_data_dir,
                 self.app_data_dir,
+                completion_marker=comp_marker if req_marker else "",
+                known_own_callback_ids=known_cbs,
             )
             if inspection.state == "read_error":
                 continue
@@ -496,17 +519,36 @@ class RelayDaemon:
                     input_step_index=inspection.input_step_index,
                     error=inspection.reason or "ambiguous_attribution",
                     enqueue_callback=True,
-                    keep_occupied=True,  # P1-2: always route through unified drain pass
+                    keep_occupied=True,
                     ts_ms=now,
                 )
                 self._transcript_stable.pop(rid, None)
+                self._relay_activity_sig.pop(rid, None)
                 continue
 
+            # Reset idle stability timer whenever unresolved async activity is active OR
+            # a new async wakeup / candidate reply / model-tool step appeared (even if brief RUNNING was missed).
+            curr_sig = (
+                inspection.latest_async_wake_step,
+                inspection.reply_step_index,
+                inspection.latest_activity_step,
+            )
+            prev_sig = self._relay_activity_sig.get(rid)
+            if (
+                inspection.has_pending_async
+                or (prev_sig is not None and curr_sig != prev_sig)
+                or (prev_sig is None and curr_sig != (None, None, None))
+            ):
+                self._idle_since.pop(to_id, None)
+            self._relay_activity_sig[rid] = curr_sig
+
+            idle_dur = self._observe_idle_duration(to_id, to_info)
             tx_stable_dur = self._observe_transcript_stability(rid, inspection.transcript_size)
 
             if (
                 inspection.state == "candidate_ready"
-                and idle_dur >= IDLE_DEBOUNCE_REPLY_SEC
+                and not inspection.has_pending_async
+                and idle_dur >= reply_debounce
                 and tx_stable_dur >= 0.4
             ):
                 reply_path = self.store.save_reply_file(rid, inspection.reply_content)
@@ -529,19 +571,22 @@ class RelayDaemon:
                     ts_ms=now,
                 )
                 if not finalized:
-                    # P2-5: clean up orphaned reply archive if finalize lost a race against cancel_relay
                     try:
                         reply_path.unlink(missing_ok=True)
                     except OSError as exc:
                         self._log(f"Failed to remove orphaned reply file {reply_path}: {exc}")
                 self._transcript_stable.pop(rid, None)
+                self._relay_activity_sig.pop(rid, None)
                 continue
 
+            # In completion-marker mode or with pending async tasks, NEVER terminate early with no_reply!
             if (
-                inspection.state == "waiting_reply"
-                and idle_dur >= NO_REPLY_IDLE_GRACE_SEC
+                not req_marker
+                and not inspection.has_pending_async
+                and inspection.state == "waiting_reply"
+                and idle_dur >= no_reply_grace
                 and tx_stable_dur >= 1.0
-                and (int(relay["saw_running"]) == 1 or now - accepted_ms >= int(NO_REPLY_IDLE_GRACE_SEC * 1000))
+                and (int(relay["saw_running"]) == 1 or now - accepted_ms >= int(no_reply_grace * 1000))
             ):
                 self.store.finalize_waiting_reply(
                     rid,
@@ -553,19 +598,26 @@ class RelayDaemon:
                     ts_ms=now,
                 )
                 self._transcript_stable.pop(rid, None)
+                self._relay_activity_sig.pop(rid, None)
                 continue
 
             if now - accepted_ms >= timeout_ms:
+                timeout_err = (
+                    f"completion_marker_missing_after_{relay['timeout_sec']}s"
+                    if req_marker
+                    else f"reply_timeout_after_{relay['timeout_sec']}s"
+                )
                 self.store.finalize_waiting_reply(
                     rid,
                     new_status="timed_out",
                     input_step_index=inspection.input_step_index,
-                    error=f"reply_timeout_after_{relay['timeout_sec']}s",
+                    error=timeout_err,
                     enqueue_callback=True,
                     keep_occupied=True,
                     ts_ms=now,
                 )
                 self._transcript_stable.pop(rid, None)
+                self._relay_activity_sig.pop(rid, None)
 
     def _dispatch_pending_callbacks(self) -> None:
         now = self.wall_ms()
@@ -577,8 +629,15 @@ class RelayDaemon:
                 continue
             seen_recipients.add(from_id)
 
-            completed_ms = int(relay["completed_ms"] or relay["updated_ms"])
-            cb_timeout_ms = int(relay["callback_timeout_sec"] or 600) * 1000
+            pending_since = int(
+                relay["callback_pending_since_ms"] or relay["completed_ms"] or relay["updated_ms"]
+            )
+            effective_cb_timeout = (
+                int(relay["callback_retry_timeout_sec"])
+                if relay.get("callback_retry_timeout_sec") is not None
+                else int(relay["callback_timeout_sec"] or get_callback_timeout_sec())
+            )
+            cb_timeout_ms = effective_cb_timeout * 1000
             cross_project = bool(int(relay["cross_project"]))
 
             from_lookup = host_inspect.lookup_conversation(from_id, self.app_data_dir)
@@ -599,11 +658,8 @@ class RelayDaemon:
 
             to_lookup = host_inspect.lookup_conversation(str(relay["to_id"]), self.app_data_dir)
             if to_lookup.state == "read_error":
-                # P0-4: preserve state and wait for host DB to become readable
                 continue
 
-            # P0-4 fail-closed project re-check in default same-project mode:
-            # if target disappeared or project changed, refuse to push target body back!
             if not cross_project:
                 if to_lookup.state != "found" or to_lookup.info is None:
                     self.store.mark_callback_result(
@@ -635,7 +691,7 @@ class RelayDaemon:
             else:
                 to_info = to_lookup.info
 
-            if now - completed_ms >= cb_timeout_ms:
+            if now - pending_since >= cb_timeout_ms:
                 self.store.mark_callback_result(
                     rid,
                     "pending",
@@ -717,15 +773,15 @@ class RelayDaemon:
 
     def _dispatch_queued_outbounds(self) -> None:
         now = self.wall_ms()
-        queue_timeout_ms = get_queue_timeout_sec() * 1000
+        default_q_timeout_sec = get_queue_timeout_sec()
         seen_targets: set[str] = set()
 
         for relay in self.store.get_queued_outbounds():
             rid = str(relay["id"])
             to_id = str(relay["to_id"])
             from_id = str(relay["from_id"])
+            queue_timeout_ms = int(relay["queue_timeout_sec"] or default_q_timeout_sec) * 1000
 
-            # P1-2: expire queued relays if target remains permanently busy past queue TTL
             if now - int(relay["created_ms"]) >= queue_timeout_ms:
                 self.store.mark_outbound_terminal(
                     rid,

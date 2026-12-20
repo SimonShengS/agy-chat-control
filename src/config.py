@@ -27,11 +27,27 @@ CLI_TIMEOUT_SEC = 60.0
 DEFAULT_TIMEOUT_SEC = 600
 MIN_TIMEOUT_SEC = 15
 MAX_TIMEOUT_SEC = 3600
+
 DEFAULT_QUEUE_TIMEOUT_SEC = 1800
-DEFAULT_CALLBACK_TIMEOUT_SEC = 600
+MIN_QUEUE_TIMEOUT_SEC = 30
+MAX_QUEUE_TIMEOUT_SEC = 7200
+
+DEFAULT_CALLBACK_TIMEOUT_SEC = 1800
+MIN_CALLBACK_TIMEOUT_SEC = 30
+MAX_CALLBACK_TIMEOUT_SEC = 7200
+
+MIN_IDLE_GRACE_SEC = 1
+MAX_IDLE_GRACE_SEC = 300
+
 DEFAULT_REPLY_MAX_CHARS = 4000
 MAX_REPLY_MAX_CHARS = 20000
 MIN_REPLY_MAX_CHARS = 200
+
+PEEK_MAX_CONVERSATIONS = 30
+PEEK_DEFAULT_REPLY_CHARS = 800
+PEEK_MIN_REPLY_CHARS = 100
+PEEK_MAX_REPLY_CHARS = 2000
+PEEK_TOTAL_CHARS_BUDGET = 24000
 
 DEFAULT_MAX_HOPS = 2
 RATE_LIMIT_WINDOW_SEC = 300
@@ -55,12 +71,13 @@ class AgentApiCommand:
         return [self.exe, *self.prefix, *args]
 
 
-def _env_int(name: str, default: int, minimum: int = 1) -> int:
+def _env_int(name: str, default: int, minimum: int = 1, maximum: int | None = None) -> int:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
     try:
-        return max(minimum, int(raw))
+        val = max(minimum, int(raw))
+        return min(maximum, val) if maximum is not None else val
     except ValueError:
         return default
 
@@ -70,7 +87,21 @@ def get_max_hops() -> int:
 
 
 def get_queue_timeout_sec() -> int:
-    return _env_int("AGY_CHAT_CONTROL_QUEUE_TIMEOUT_SEC", DEFAULT_QUEUE_TIMEOUT_SEC, minimum=30)
+    return _env_int(
+        "AGY_CHAT_CONTROL_QUEUE_TIMEOUT_SEC",
+        DEFAULT_QUEUE_TIMEOUT_SEC,
+        minimum=MIN_QUEUE_TIMEOUT_SEC,
+        maximum=MAX_QUEUE_TIMEOUT_SEC,
+    )
+
+
+def get_callback_timeout_sec() -> int:
+    return _env_int(
+        "AGY_CHAT_CONTROL_CALLBACK_TIMEOUT_SEC",
+        DEFAULT_CALLBACK_TIMEOUT_SEC,
+        minimum=MIN_CALLBACK_TIMEOUT_SEC,
+        maximum=MAX_CALLBACK_TIMEOUT_SEC,
+    )
 
 
 def get_rate_limit_window_sec() -> int:
