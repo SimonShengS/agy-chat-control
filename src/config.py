@@ -10,7 +10,7 @@ import subprocess
 
 
 PLUGIN_NAME = "agy-chat-control"
-SERVER_VERSION = "0.2.1"
+SERVER_VERSION = "0.2.2"
 SIDECAR_NAME = "control"
 
 # Tunable operational constants

@@ -8,7 +8,7 @@ description: >-
   coordinate with another existing Antigravity conversation.
 ---
 
-# AGY Chat Control Usage Guide (v0.2.1)
+# AGY Chat Control Usage Guide (v0.2.2)
 
 The `agy-chat-control` plugin provides 6 MCP tools on server `control`:
 
@@ -22,11 +22,11 @@ The `agy-chat-control` plugin provides 6 MCP tools on server `control`:
 ## Mandatory Rules
 
 1. **Always pass your own `Conversation ID`** as `from_conversation_id` on every tool call (found in `<user_information>`).
-2. **Choosing delivery modes (`as_user`, `auto_reply`, `require_completion_marker`)**:
-   - **`as_user=true` (default — prefer in almost all cases)**: Sidecar drives the target conversation as an explicit user turn (`<USER_REQUEST>`, supports optional `model`) while preserving full traceability via `[agy-chat-control req=<id>]`. **Always default to `as_user=true` when acting on behalf of the user to manage, instruct, or execute tasks in other conversations** (highest instruction compliance).
-   - **`as_user=false` (agent `SYSTEM_MESSAGE`, supports optional `title`)**: For simple information passing both modes work; choose `as_user=false` specifically when sending pure FYI/status notifications that should not pollute the target's human user-message history, or when intentionally sending a lower-authority notice that should not override the user's original instructions in the target chat.
-   - **`auto_reply=true` (default)**: After `send_to_conversation` returns `queued`, **end your turn and wait reactively** for the `[agy-chat-control cb=<id>]` callback notification (callbacks always arrive as `SYSTEM_MESSAGE`). Do NOT poll in a loop or run shell `sleep`.
-   - **`require_completion_marker=true`** *(recommended for long multi-turn tasks)*: Whenever the target conversation may launch background commands, subagents, timers, or external dispatches (e.g., Codex Monitor), set `require_completion_marker=true` so intermediate progress replies do not close the relay early.
+2. **Choose the delivery policy before the message identity**:
+   - **`delivery_mode="task"` (default)**: Use for worker instructions. Default `as_user=true` sends a user turn with optional `model`. Use `as_user=false` for a `SYSTEM_MESSAGE` with optional `title`. Both protect worker execution even when `auto_reply=false`.
+   - **`delivery_mode="notify"`**: Use for one-way events to a Core or Domain Lead with a watchdog. Pass `auto_reply=false` explicitly and omit `as_user` (only `false` is valid). A `title` is allowed. Omit `model`, `require_completion_marker` and `replace_waiting_message_id`. Expect no automatic callback.
+   - **`auto_reply=true` (task default)**: After queueing the intended batch, end your turn and wait for `[agy-chat-control cb=<id>]` callbacks. Do not poll in a loop or run shell `sleep`.
+   - **`require_completion_marker=true`**: Use for multi-turn tasks with automatic replies to keep intermediate progress reports from closing the relay early.
    - **`if_target_busy="reject"`** *(optional)*: Use when you want to probe-and-dispatch without queueing behind a long-running task; use `peek_conversations` to batch-monitor multiple worker conversations cleanly.
    - **`allow_cross_project=false` (default)**: Only target conversations in the same project. Only pass `allow_cross_project=true` when the user explicitly asks to contact a conversation in another project.
 3. **Handling callbacks (`[agy-chat-control cb=<id>]`) & untrusted data boundaries**:
@@ -44,11 +44,13 @@ The `agy-chat-control` plugin provides 6 MCP tools on server `control`:
 
 | Role | When the Sidecar can proceed |
 |---|---|
-| Target of an ordinary message | Delivery, completion and release require stable, full `IDLE`. Unresolved async work keeps the target occupied. |
-| Origin receiving a callback | Stable `IDLE` permits callback delivery and release even with `not_fully_idle=true` from a schedule or background task. Actual `RUNNING` blocks both. |
+| `task` target | Delivery, completion and release require stable, full `IDLE`. Unresolved async work keeps the target occupied. |
+| `notify` target or callback recipient | Stable `IDLE` allows delivery even with `not_fully_idle=true`. Actual `RUNNING` blocks delivery and release. Only confirmed `delivered` notifications qualify for turn-based release. |
 
-Each recipient still has one shared slot. Avoid nested waits such as `A -> M -> B`. While A is waiting for M's reply, B's callback to M cannot enter that slot. Have A dispatch directly to both workers when possible.
+For three levels, have Core send `notify` to four Domain Leads. Each Lead dispatches `task` with automatic replies to its Leaf Workers and reports back via `notify` once all results arrive. Waiting for an automatic reply from a Lead would occupy the slot needed for Leaf callbacks.
 
-1. Check `target_idle` (host state) and `blocking_relays` (your own other requests to this target) on both accepted and rejected sends. An empty list can coexist with `busy_reasons=["relay_occupied"]` when another caller holds the slot. Use `get_relay_status` to inspect a specific request.
-2. Only when the intended action is to supersede a stalled request, pass its exact `message_id` as `replace_waiting_message_id` with `if_target_busy="queue"`. The old request must still be yours, `waiting_reply` and occupying the same target. The target must be fully idle with a readable, consistent transcript, evidence of consumption and no unresolved async work.
-3. Success returns `replaced_waiting_message_id`. This cancels the old wait and queues the new request atomically. It cannot undo prior work or bypass the Sidecar's safe release of the old slot. A failed replacement leaves the old wait untouched. For retries, reuse the same `request_id` and all original parameters, including the replacement ID.
+Outbound messages use strict FIFO per target. A queued task can block a later notification. After upgrade, existing relays remain tasks, including `delivered` messages that still hold a slot. Both modes share the same sender-target rate limit.
+
+1. Check `delivery_mode`, `not_fully_idle`, strict `target_idle` and your own `blocking_relays` on accepted and busy-rejected sends. A watchdog alone allows notifications even when `target_idle=false`. Check `peek_conversations` for `relay_occupied` (outbound or callback occupancy, excluding pure queueing) and `latest_relay.delivery_mode` when present. Another caller can hold the slot without appearing in your list. Set `include_last_reply=false` to skip transcript reads.
+2. Only when the intended action is to supersede a stalled request, send a new `task` and pass the old request's exact `message_id` as `replace_waiting_message_id` with `if_target_busy="queue"`. The old request must still be yours, `waiting_reply` and occupying the same target. The target must be fully idle with a readable, consistent transcript, evidence of consumption and no unresolved async work.
+3. Success returns `replaced_waiting_message_id`. This cancels the old wait and queues the new request atomically. It cannot undo prior work or bypass the Sidecar's safe release of the old slot. A failed replacement leaves the old wait untouched. For retries, reuse the same `request_id` and all original parameters, including the delivery mode and replacement ID.

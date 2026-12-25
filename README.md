@@ -30,9 +30,9 @@ When you maintain multiple specialized long-lived conversations in a project (e.
 
 ### Core Features
 
-- **Dual Delivery Modes (`--as-user` toggle)**:
-  - `as_user=true` *(default)*: Delivered via Sidecar `agentapi send-message --as-user` (`<USER_REQUEST>` in the target conversation), optionally overriding `--model`. **Recommended by default—especially when the master conversation acts on behalf of the user to manage, instruct, or drive other conversations** (highest instruction compliance, with full audit trail via `[agy-chat-control req=<id>]`).
-  - `as_user=false`: Delivered as an agent `SYSTEM_MESSAGE` with optional `--title`. Both modes work for simple information passing; use `as_user=false` when you want pure status/FYI notifications without polluting the target's human chat bubbles, or when you intentionally want a lower-authority notice that won't override the user's original instructions in the target conversation.
+- **Delivery policy and message identity**:
+  - `delivery_mode="task"` (default) protects worker execution. It defaults to `as_user=true` with an optional `model`. Set `as_user=false` to send a `SYSTEM_MESSAGE` with an optional `title` while retaining strict scheduling.
+  - `delivery_mode="notify"` sends a one-way event to a coordinator with an active schedule. Set `auto_reply=false` and omit `as_user` (fixed at `false`). You may supply a `title`. Leave `model` and `replace_waiting_message_id` empty and `require_completion_marker=false`.
 - **Automatic Reply Capture & Reactive Callback (`auto_reply=true` by default)**:
   - Non-blocking enqueue: the master conversation finishes its turn immediately and wakes up reactively when the target finishes—no polling loops or shell `sleep`.
   - **Full reply restoration**: Automatically restores host-truncated `PLANNER_RESPONSE` entries from `transcript_full.jsonl` and archives the full reply to `~/.gemini/antigravity/agy-chat-control/replies/<message_id>.md`.
@@ -92,22 +92,25 @@ python scripts/sync_plugin.py
 | Tool | Purpose | Key Parameters |
 |---|---|---|
 | `list_conversations` | Discover candidate target conversations | `from_conversation_id` *(req)*, `query`, `include_cross_project=false`, `include_subagents=false`, `include_archived=false`, `limit=20` |
-| `send_to_conversation` | Queue a message to another conversation (non-blocking) | `from_conversation_id` *(req)*, `to_conversation_id` *(req)*, `message` *(req)*, `as_user=true`, `model=""`, `title=""`, `auto_reply=true`, `require_completion_marker=false`, `idle_grace_sec`, `allow_cross_project=false`, `timeout_sec=600`, `callback_timeout_sec=1800`, `queue_timeout_sec=1800`, `if_target_busy="queue"`, `replace_waiting_message_id=""`, `reply_max_chars=4000`, `request_id=""`, `parent_message_id=""` |
+| `send_to_conversation` | Queue a message to another conversation (non-blocking) | `from_conversation_id` *(req)*, `to_conversation_id` *(req)*, `message` *(req)*, `delivery_mode="task"`, `as_user`, `model=""`, `title=""`, `auto_reply=true`, `require_completion_marker=false`, `idle_grace_sec`, `allow_cross_project=false`, `timeout_sec=600`, `callback_timeout_sec=1800`, `queue_timeout_sec=1800`, `if_target_busy="queue"`, `replace_waiting_message_id=""`, `reply_max_chars=4000`, `request_id=""`, `parent_message_id=""` |
 | `get_relay_status` | Inspect relay status, callback status, reply & Sidecar health | `from_conversation_id` *(req)*, `message_id=""`, `include_full_reply=false`, `limit=10` |
 | `cancel_relay` | Cancel a queued relay or stop waiting for reply callback | `from_conversation_id` *(req)*, `message_id` *(req)* |
 | `retry_callback` | Safely re-queue an unattempted timed-out callback | `from_conversation_id` *(req)*, `message_id` *(req)*, `callback_timeout_sec` |
 | `peek_conversations` | Batch read-only probe of up to 30 conversations (status, latest reply preview & relay state) | `from_conversation_id` *(req)*, `conversation_ids` *(req)*, `include_last_reply=true`, `last_reply_max_chars=800`, `allow_cross_project=false` |
 
-### Scheduling and stalled requests in v0.2.1
+### Scheduling and stalled requests in v0.2.2
 
 | Recipient role | Delivery and release |
 |---|---|
-| Target of an ordinary message | Delivery, completion and release require stable `IDLE` with `not_fully_idle=false`. Unresolved async work keeps the target occupied. |
+| `task` target, even with `auto_reply=false` | Delivery, completion and release require stable `IDLE` with `not_fully_idle=false`. Unresolved async work keeps the target occupied. |
+| `notify` target | Stable `IDLE` allows delivery despite a schedule. A `delivered` event releases its slot after the turn, with a 60-second fallback that still requires stable `IDLE`. Unconfirmed deliveries retain strict checks. |
 | Origin receiving a callback | Stable `IDLE` permits `SYSTEM_MESSAGE` callbacks even with `not_fully_idle=true`. A schedule or background job can remain active. Actual `RUNNING` blocks both delivery and release. |
 
-**Avoid nested waits** such as `A -> M -> B`. While A's request occupies M in `waiting_reply`, B's callback to M must wait for the same recipient slot. Where possible, have A contact both workers directly.
+**Three levels.** One Core sends `notify` to four Domain Leads. Each Lead sends four `task` requests with automatic replies to Leaf Workers, then reports the combined results via `notify` to Core. This keeps each Lead's slot available for callbacks after its turn ends. A parent waiting for a Lead's automatic reply would hold that slot and block the Leaf callbacks.
 
-`send_to_conversation` returns `target_idle` (strict host state) and `blocking_relays` on acceptance and busy rejection. The list shows only your other requests to that target, including queued messages and cancelled requests still holding the slot. Other callers' IDs stay private, so `busy_reasons` can include `relay_occupied` even when the list is empty.
+**Ordering and upgrades.** Outbound messages share a FIFO queue per target. A notification cannot pass a task waiting for full idle. Upgrading preserves every existing relay as `task`, including `delivered` messages still holding a slot. Both modes share the same sender-target rate limit. Changing the mode on a retry conflicts with the original `request_id`.
+
+**Diagnostics.** Accepted and busy-rejected sends include `delivery_mode`, `not_fully_idle`, strict `target_idle` and your own `blocking_relays` with their modes. A watchdog alone can make `target_idle=false` while a notification is still eligible. Check `peek_conversations` for `relay_occupied` (outbound or callback slot held, excluding queued-only work) and `latest_relay.delivery_mode` when available. Other callers' IDs stay private. Set `include_last_reply=false` to skip transcript reads.
 
 To supersede a stalled wait, send the new message with `if_target_busy="queue"` and `replace_waiting_message_id="<old message_id>"`. The old request must still belong to you, target the same conversation and hold its slot in `waiting_reply`. The target must be fully idle with a readable, consistent transcript, evidence of consumption and no unresolved async work. Success returns `replaced_waiting_message_id`. Cancellation of the old wait and enqueueing the new message are atomic. Prior work remains in effect and delivery waits for the Sidecar to release the old slot. For safe retries, reuse the same `request_id` and parameters, including the old ID.
 
@@ -115,8 +118,8 @@ To supersede a stalled wait, send the new message with `if_target_busy="queue"` 
 
 - **Drive another conversation and get results back**:
   > *"List conversations in this project, find the 'Backend API' conversation, ask it to run the unit tests and summarize any failures, and report back to me once it finishes."*
-- **Switch to agent notification mode (`as_user=false`, fire-and-forget)**:
-  > *"Send a non-blocking agent notification (`as_user=false`, `auto_reply=false`) to conversation `<id>` letting it know the schema migration is merged."*
+- **Send a one-way event**:
+  > *"Send a non-blocking agent notification (`delivery_mode="notify"`, `auto_reply=false`) to conversation `<id>` letting it know the schema migration is merged."*
 - **Cross-project coordination**:
   > *"With `allow_cross_project=true`, ask the 'Docs' conversation `<id>` in our docs project to update the changelog for v0.2 and send the diff summary back here."*
 
@@ -158,9 +161,9 @@ To supersede a stalled wait, send the new message with `if_target_busy="queue"` 
 
 ### 核心功能
 
-- **支持 `--as-user` 双模式切换**：
-  - `as_user=true`（**默认推荐**）：由 Sidecar 调用 `agentapi send-message --as-user`，以真实用户发言形态（`<USER_REQUEST>`）驱动目标会话，支持按次指定 `--model`，同时保留 `[agy-chat-control req=<id>]` 与数据库完整追溯记录。**日常默认使用此模式，尤其适合主控会话代替用户管理、下发任务和驱动其他会话**（模型指令服从度最高）。
-  - `as_user=false`：以 agent `SYSTEM_MESSAGE` 形态发送，支持自定义 `--title`。如果只是传递信息两种模式都可用；当你只想发纯进度通知/提醒、不想污染目标会话的人类用户发言记录，或刻意以低权重外部通知避免覆盖目标会话中原有人类指令时，可选用 `as_user=false`（插件的自动回传同样固定采用此模式）。
+- **投递策略与消息身份**：
+  - 默认 `delivery_mode="task"` 保护 Worker 的执行过程。默认 `as_user=true`，可指定 `model`。改用 `as_user=false` 可发送带可选 `title` 的 `SYSTEM_MESSAGE`，仍遵守严格调度。
+  - `delivery_mode="notify"` 向挂着看门狗的协调会话发送单向事件。须指定 `auto_reply=false`，可省略 `as_user`（固定为 `false`），支持 `title`。请将 `model` 和 `replace_waiting_message_id` 留空，并保持 `require_completion_marker=false`。
 - **自动抓取结果并回传主控会话（默认 `auto_reply=true`）**：
   - 非阻塞入队：主控会话发完即可结束当前轮次，等待目标跑完后由 Sidecar 自动唤醒汇报，无需循环轮询或 `sleep`。
   - **完整回复还原**：自动通过同目录 `transcript_full.jsonl` 还原被宿主截断的长回复，并将完整正文落盘至 `~/.gemini/antigravity/agy-chat-control/replies/<message_id>.md`。
@@ -203,22 +206,25 @@ python scripts/sync_plugin.py
 | 工具名 | 作用 | 核心参数 |
 |---|---|---|
 | `list_conversations` | 发现可发送的目标会话 | `from_conversation_id`（必填）, `query`, `include_cross_project=false`, `include_subagents=false`, `include_archived=false`, `limit=20` |
-| `send_to_conversation` | 向目标会话入队发消息（非阻塞） | `from_conversation_id`（必填）, `to_conversation_id`（必填）, `message`（必填）, `as_user=true`, `model=""`, `title=""`, `auto_reply=true`, `require_completion_marker=false`, `idle_grace_sec`, `allow_cross_project=false`, `timeout_sec=600`, `callback_timeout_sec=1800`, `queue_timeout_sec=1800`, `if_target_busy="queue"`, `replace_waiting_message_id=""`, `reply_max_chars=4000`, `request_id=""`, `parent_message_id=""` |
+| `send_to_conversation` | 向目标会话入队发消息（非阻塞） | `from_conversation_id`（必填）, `to_conversation_id`（必填）, `message`（必填）, `delivery_mode="task"`, `as_user`, `model=""`, `title=""`, `auto_reply=true`, `require_completion_marker=false`, `idle_grace_sec`, `allow_cross_project=false`, `timeout_sec=600`, `callback_timeout_sec=1800`, `queue_timeout_sec=1800`, `if_target_busy="queue"`, `replace_waiting_message_id=""`, `reply_max_chars=4000`, `request_id=""`, `parent_message_id=""` |
 | `get_relay_status` | 查询投递/回传状态、完整回复与 Sidecar 健康度 | `from_conversation_id`（必填）, `message_id=""`, `include_full_reply=false`, `limit=10` |
 | `cancel_relay` | 撤回未投递的排队消息，或停止继续监听回传 | `from_conversation_id`（必填）, `message_id`（必填） |
 | `retry_callback` | 安全补投因主控繁忙而未尝试即超时的回调 | `from_conversation_id`（必填）, `message_id`（必填）, `callback_timeout_sec` |
 | `peek_conversations` | 批量只读探针（最多 30 个会话），一次查状态、最新回复摘要与关联 relay | `from_conversation_id`（必填）, `conversation_ids`（必填）, `include_last_reply=true`, `last_reply_max_chars=800`, `allow_cross_project=false` |
 
-### v0.2.1 调度与停滞请求处理
+### v0.2.2 调度与停滞请求处理
 
 | 接收方角色 | 投递与占用释放条件 |
 |---|---|
-| 普通消息的目标会话（Target） | 投递、完工和释放均要求稳定 `IDLE` 且 `not_fully_idle=false`。异步任务未结束时保留目标占用。 |
+| `task` 目标（含 `auto_reply=false`） | 投递、完工和释放均要求稳定 `IDLE` 且 `not_fully_idle=false`。异步任务未结束时保留目标占用。 |
+| `notify` 目标 | 挂着看门狗时稳定 `IDLE` 即可投递。`delivered` 通知在回合结束后释放，缺少消费证据时需满 60 秒且稳定 `IDLE`。投递未确认时仍严格保占。 |
 | 接收回调的主控会话（Origin） | 稳定 `IDLE` 时，即使 `schedule` 或后台任务使 `not_fully_idle=true`，仍可接收和释放 `SYSTEM_MESSAGE` 回调。真实 `RUNNING` 期间两者均暂停。 |
 
-**避免 `A -> M -> B` 嵌套等待**。若 A 发给 M 的请求仍在 `waiting_reply`，B 回给 M 的消息也要等 M 的同一个接收槽位释放。可行时由 A 分别向 M 和 B 派发任务。
+**三层编排**。1 个 Core 用 `notify` 通知 4 个 Domain Lead，每个 Lead 向 4 个 Leaf Worker 派发自动回传的 `task`，收齐结果后用 `notify` 向 Core 汇报。这样 Lead 当前回合结束后即可接收 Leaf 回调。若 Core 等待 Lead 自动回传，Lead 的接收槽位会一直被占用，阻塞 Leaf 回调。
 
-`send_to_conversation` 在接受请求和因忙拒绝时都返回 `target_idle`（宿主严格空闲状态）和 `blocking_relays`。列表仅显示当前发起方发往同一目标的其他请求，包括排队记录、已取消但仍占用目标的记录。其他发起方的消息 ID 不会公开，因此列表为空时，`busy_reasons` 仍可能包含 `relay_occupied`。
+**顺序与升级**。同一目标的出站消息严格 FIFO，通知不能越过等待完全空闲的任务。升级后所有旧记录均保留为 `task`，包括仍占用槽位的 `delivered` 消息。两种模式共用发起方与目标之间的限流额度。同一 `request_id` 重试时切换模式会报冲突。
+
+**诊断**。接受和因忙拒绝均返回 `delivery_mode`、`not_fully_idle`、严格的 `target_idle` 及带模式的本方 `blocking_relays`。仅看门狗导致 `target_idle=false` 时仍可发通知。用 `peek_conversations` 查看 `relay_occupied`（出站或回调实际占用，纯排队为假）及可用的 `latest_relay.delivery_mode`。其他发起方的消息 ID 保密。设置 `include_last_reply=false` 可跳过转录读取。
 
 确需替换停滞的等待时，发送新消息并指定 `if_target_busy="queue"` 和 `replace_waiting_message_id="<旧 message_id>"`。旧请求须由当前发起方发往同一目标，仍为 `waiting_reply` 且占用目标。目标须严格空闲，转录可读且一致，有旧请求已被消费的证据，无未决异步任务。成功时返回 `replaced_waiting_message_id`。取消旧等待与新消息入队在同一事务中完成，无法撤销目标已执行的操作，新消息仍需等待 Sidecar 安全释放旧占用。重试时应沿用相同的 `request_id` 和全部参数，包括旧消息 ID。
 
@@ -226,8 +232,8 @@ python scripts/sync_plugin.py
 
 - **主控派活 + 自动回收结果（默认 `as_user=true`, `auto_reply=true`）**：
   > 「查一下这个项目里叫『后端开发』的会话，给它发消息让它跑一遍单测并汇总失败原因，等它跑完把结果汇报给我。」
-- **切换为 agent 通知模式（`as_user=false`，单向不等待）**：
-  > 「用 `as_user=false`、`auto_reply=false` 给会话 `<id>` 发一条通知，告诉它接口字段已经合并。」
+- **发送单向事件**：
+  > 「用 `delivery_mode="notify"`、`auto_reply=false` 给会话 `<id>` 发一条通知，告诉它接口字段已经合并。」
 - **跨项目协作（显式放行）**：
   > 「开启 `allow_cross_project=true`，给文档项目里的会话 `<id>` 发消息让它根据本次改动更新 CHANGELOG，并把结果回传回来。」
 

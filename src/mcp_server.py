@@ -1,4 +1,4 @@
-"""Pure Python stdlib MCP stdio server (UTF-8 NDJSON) for agy-chat-control v0.2.1."""
+"""Pure Python stdlib MCP stdio server (UTF-8 NDJSON) for agy-chat-control."""
 from __future__ import annotations
 
 import json
@@ -42,7 +42,7 @@ from config import (
 )
 import host_inspect
 from relay_daemon import build_agentapi_send_argv
-from store import RelayStore, build_outbound_wire_text
+from store import RelayStore, build_outbound_wire_text, validate_delivery_mode
 
 
 SERVER_NAME = "agy-chat-control"
@@ -97,7 +97,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "name": "send_to_conversation",
         "description": (
             "Queue a cross-conversation message for Sidecar delivery. Non-blocking: returns message_id immediately. "
-            "Defaults to as_user=true, auto_reply=true, and same-project restriction (allow_cross_project=false). "
+            "Defaults to delivery_mode=task, as_user=true, auto_reply=true, and same-project restriction (allow_cross_project=false). "
             "For multi-turn async tasks (background commands, subagents, Codex dispatches), pass require_completion_marker=true. "
             "When auto_reply=true, end your turn and wait for the [agy-chat-control cb=<id>] callback notification."
         ),
@@ -116,10 +116,22 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Prompt or notification text to deliver to the target conversation.",
                 },
+                "delivery_mode": {
+                    "type": "string",
+                    "enum": ["task", "notify"],
+                    "default": "task",
+                    "description": (
+                        "Use task for Leaf Workers requiring full idle protection. Use notify for one-way "
+                        "events to a Core or Domain Lead with a scheduled watchdog. Requires auto_reply=false "
+                        "and as_user=false. No model, completion marker or waiting relay replacement."
+                    ),
+                },
                 "as_user": {
                     "type": "boolean",
-                    "description": "True (default) sends via Sidecar --as-user; false sends as an agent SYSTEM_MESSAGE.",
-                    "default": True,
+                    "description": (
+                        "True sends via Sidecar --as-user (task default). False sends a SYSTEM_MESSAGE "
+                        "(default and required for notify)."
+                    ),
                 },
                 "model": {
                     "type": "string",
@@ -284,7 +296,8 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "name": "peek_conversations",
         "description": (
             "Batch read-only probe of up to 30 conversations returning live run state, step_count, last_modified_time, "
-            "latest visible non-tool reply preview (untrusted_data, NOT proof of task completion), and latest relay status. "
+            "latest visible non-tool reply preview (untrusted_data, NOT proof of task completion), and latest caller-owned relay status. "
+            "relay_occupied includes outbound and callback occupancy, excluding queued-only messages. "
             "Enforces same-project isolation by default."
         ),
         "inputSchema": {
@@ -387,6 +400,7 @@ class RelayToolService:
             "hop_count": row["hop_count"],
             "from_conversation_id": row["from_id"],
             "to_conversation_id": row["to_id"],
+            "delivery_mode": row.get("delivery_mode", "task"),
             "as_user": bool(row["as_user"]),
             "model": row["model"],
             "title": row["title"],
@@ -502,7 +516,8 @@ class RelayToolService:
         if from_id == to_id:
             raise ValueError("Self-messaging (from_conversation_id == to_conversation_id) is disabled.")
 
-        as_user = self._optional_bool(args, "as_user", True)
+        delivery_mode = self._optional_str(args, "delivery_mode", "task")
+        as_user = self._optional_bool(args, "as_user", delivery_mode == "task")
         model = self._optional_str(args, "model", "")
         title = self._optional_str(args, "title", "")
         auto_reply = self._optional_bool(args, "auto_reply", True)
@@ -514,6 +529,10 @@ class RelayToolService:
         request_id = self._optional_str(args, "request_id", "")
         parent_id = self._optional_str(args, "parent_message_id", "")
 
+        validate_delivery_mode(
+            delivery_mode, auto_reply=auto_reply, as_user=as_user, model=model,
+            require_completion_marker=req_completion_marker, replace_waiting_message_id=replace_id,
+        )
         if model and not as_user:
             raise ValueError("Parameter 'model' is only supported when as_user=true.")
         if title and as_user:
@@ -608,7 +627,9 @@ class RelayToolService:
         host_busy_reasons: list[str] = []
         if to_info.status == host_inspect.RUNNING_STATUS:
             host_busy_reasons.append("host_running")
-        if to_info.not_fully_idle:
+        elif to_info.status != host_inspect.IDLE_STATUS:
+            host_busy_reasons.append("host_not_idle")
+        if delivery_mode == "task" and to_info.not_fully_idle:
             host_busy_reasons.append("host_not_fully_idle")
 
         target_idle = host_inspect.is_conversation_idle(to_info)
@@ -630,6 +651,7 @@ class RelayToolService:
             to_project_id=to_info.project_id,
             cross_project=allow_cross,
             raw_message=raw_message,
+            delivery_mode=delivery_mode,
             as_user=as_user,
             model=model,
             title=title,
@@ -651,6 +673,7 @@ class RelayToolService:
         if row is None:
             return {
                 "accepted": False,
+                "delivery_mode": delivery_mode,
                 "rejected_reason": "target_busy",
                 "busy_reasons": busy_reasons,
                 "target_idle": target_idle,
@@ -666,10 +689,12 @@ class RelayToolService:
 
         result = {
             "accepted": True,
+            "not_fully_idle": to_info.not_fully_idle,
             "message_id": row["id"],
             "request_id": row["request_id"],
             "deduplicated": dedup,
             "status": row["status"],
+            "delivery_mode": row.get("delivery_mode", "task"),
             "as_user": bool(row["as_user"]),
             "auto_reply": bool(row["auto_reply"]),
             "require_completion_marker": bool(row["require_completion_marker"]),
@@ -895,6 +920,7 @@ class RelayToolService:
             if allow_cross or host_inspect.is_same_project(caller.project_id, info.project_id):
                 authorized_ids.append(cid)
 
+        occupied_ids = self.store.get_occupied_recipients(authorized_ids)
         latest_relays = self.store.get_latest_relays_for_targets(from_id, authorized_ids)
 
         omitted_placeholder = {
@@ -925,6 +951,7 @@ class RelayToolService:
             entry: dict[str, Any] = {
                 "conversation_id": info.conversation_id,
                 "ok": True,
+                "relay_occupied": cid in occupied_ids,
                 "title": self._cap_field_text(info.title, 100),
                 "status": info.status,
                 "not_fully_idle": info.not_fully_idle,
@@ -940,6 +967,7 @@ class RelayToolService:
                 {
                     "message_id": rel["id"],
                     "status": rel["status"],
+                    "delivery_mode": rel.get("delivery_mode", "task"),
                     "callback_status": rel["callback_status"],
                     "target_occupied": bool(rel["target_occupied"]),
                     "error": self._cap_field_text(str(rel["error"] or ""), 100),

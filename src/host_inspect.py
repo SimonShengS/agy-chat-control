@@ -112,13 +112,12 @@ def is_conversation_idle(info: ConversationInfo | None) -> bool:
     return info.status == IDLE_STATUS and not info.not_fully_idle
 
 
-def is_conversation_ready_for_callback(info: ConversationInfo | None) -> bool:
-    """Only for Origin SYSTEM_MESSAGE callback delivery and occupancy release.
-
-    A schedule or background task may keep not_fully_idle true. Never use this
-    for Target completion, Target drain, or ordinary outbound delivery.
-    """
+def is_conversation_ready_for_reactive_turn(info: ConversationInfo | None) -> bool:
+    """Callbacks and notifications may start an idle turn with a pending schedule."""
     return info is not None and not info.killed and info.status == IDLE_STATUS
+
+
+is_conversation_ready_for_callback = is_conversation_ready_for_reactive_turn
 
 
 def parse_system_message_envelope(content: str) -> ParsedSystemEnvelope:
@@ -875,18 +874,18 @@ def _read_relay_transcript(
     return _RelayTranscript(post_entries, full_cache, own_steps, competing_steps, internal_details)
 
 
-def has_attributed_callback_response(
+def has_attributed_turn_response(
     conversation_id: str,
-    callback_marker: str,
+    marker: str,
     baseline_step_index: int,
     conversation_app_data_dir: str = "",
     app_data_dir: Path | None = None,
     *,
     known_own_callback_ids: set[str] | None = None,
 ) -> bool:
-    """A tool-free final answer proves callback consumption even with pending Origin tasks."""
+    """A tool-free final answer proves turn consumption even with pending background tasks."""
     transcript = _read_relay_transcript(
-        conversation_id, baseline_step_index, callback_marker, conversation_app_data_dir,
+        conversation_id, baseline_step_index, marker, conversation_app_data_dir,
         app_data_dir, known_own_callback_ids,
     )
     if isinstance(transcript, str) or len(transcript.own_steps) != 1:
@@ -900,6 +899,21 @@ def has_attributed_callback_response(
     return _select_final_planner_response(
         window_entries, transcript.full_cache, internal_details_by_step=transcript.internal_details
     ) is not None
+
+
+def has_attributed_callback_response(
+    conversation_id: str,
+    callback_marker: str,
+    baseline_step_index: int,
+    conversation_app_data_dir: str = "",
+    app_data_dir: Path | None = None,
+    *,
+    known_own_callback_ids: set[str] | None = None,
+) -> bool:
+    return has_attributed_turn_response(
+        conversation_id, callback_marker, baseline_step_index, conversation_app_data_dir,
+        app_data_dir, known_own_callback_ids=known_own_callback_ids,
+    )
 
 
 def verify_waiting_relay_safe_to_replace(

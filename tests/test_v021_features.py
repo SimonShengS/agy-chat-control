@@ -67,7 +67,7 @@ class ReplacementTests(unittest.TestCase):
             self.assertEqual(first["replace_waiting_message_id"], "")
             self.assertEqual(first["blocking_relays"], [{
                 "message_id": old, "status": "waiting_reply", "require_completion_marker": True,
-                "target_occupied": True, "blocking_kind": "active_or_occupied", "age_sec": 12,
+                "delivery_mode": "task", "target_occupied": True, "blocking_kind": "active_or_occupied", "age_sec": 12,
             }])
             self.assertTrue(self.store.cancel_relay("master", old)[0])
             second = self.send()
@@ -75,7 +75,7 @@ class ReplacementTests(unittest.TestCase):
             self.assertEqual(second["blocking_relays"], [
                 {**first["blocking_relays"][0], "status": "cancelled"},
                 {"message_id": first["message_id"], "status": "queued", "require_completion_marker": False,
-                 "target_occupied": False, "blocking_kind": "queued_ahead", "age_sec": 0},
+                 "delivery_mode": "task", "target_occupied": False, "blocking_kind": "queued_ahead", "age_sec": 0},
             ])
         with patch("store.now_ms", return_value=now + 3_000):
             rejected = self.send(if_target_busy="reject")
@@ -429,7 +429,9 @@ class ReplacementTests(unittest.TestCase):
         self.assertEqual(self.store.get_relay_internal(new["message_id"])["status"], "queued")
 
 
-class CallbackTests(unittest.TestCase):
+class RelayDaemonCase(unittest.TestCase):
+    extra_recipients = ()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -437,7 +439,7 @@ class CallbackTests(unittest.TestCase):
         self.workers = [f"worker-{i}" for i in range(16)]
         _create_host_db(self.root, [
             {"conversation_id": cid, "project_id": "p", "title": cid}
-            for cid in ["M", "A", *self.workers]
+            for cid in ["M", "A", *self.workers, *self.extra_recipients]
         ])
         self.store = RelayStore(self.root / "relay.db", self.root / "replies")
         self.clock = FakeClock()
@@ -489,6 +491,8 @@ class CallbackTests(unittest.TestCase):
     def callback(self, rid, index=0):
         return self.step(index, "SYSTEM_MESSAGE", _sys_envelope("system", format_callback_marker(rid) + "\nok"))
 
+
+class CallbackTests(RelayDaemonCase):
     def test_16_callbacks_serial_with_persistent_schedule_and_competing_outbound(self):
         ids = [self.pending(i) for i in range(16)]
         queued = self.enqueue("A", "M")
@@ -608,7 +612,7 @@ class CallbackTests(unittest.TestCase):
             )
             if status == "accepted":
                 _write_transcript(self.root, "M", [self.callback(rid), self.step(1, "PLANNER_RESPONSE", "ok")])
-            self.daemon._cb_idle_since["M"] = self.clock.get_mono()
+            self.daemon._reactive_idle_since["M"] = self.clock.get_mono()
             self.tick(65)
             row = self.store.get_relay_internal(rid)
             self.assertEqual((row["callback_status"], row["callback_occupied"]), (status, 1))

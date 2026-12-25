@@ -202,7 +202,7 @@ class RelayDaemon:
         self._in_flight: dict[tuple[str, str], _InFlightJob] = {}
         self._last_heartbeat_mono: float = -1e9
         self._idle_since: dict[str, float] = {}
-        self._cb_idle_since: dict[str, float] = {}
+        self._reactive_idle_since: dict[str, float] = {}
         self._transcript_stable: dict[str, tuple[int, float]] = {}
         self._relay_activity_sig: dict[str, tuple[int | None, int | None, int | None]] = {}
 
@@ -215,29 +215,28 @@ class RelayDaemon:
     def _log(self, msg: str) -> None:
         print(f"[agy-chat-control-sidecar] {msg}", file=sys.stderr, flush=True)
 
-    def _reset_idle_timers(self, conversation_id: str, *, include_callback: bool = True) -> None:
+    def _reset_idle_timers(self, conversation_id: str) -> None:
         self._idle_since.pop(conversation_id, None)
-        if include_callback:
-            self._cb_idle_since.pop(conversation_id, None)
+        self._reactive_idle_since.pop(conversation_id, None)
 
     def _lookup_conversation(self, conversation_id: str) -> host_inspect.HostLookupResult:
         lookup = host_inspect.lookup_conversation(conversation_id, self.app_data_dir)
         info = lookup.info
         # Invalidate both observations even if a later lock or project check skips dispatch.
-        if info is None or info.killed or info.status == host_inspect.RUNNING_STATUS:
+        if not host_inspect.is_conversation_ready_for_reactive_turn(info):
             self._reset_idle_timers(conversation_id)
         elif info.not_fully_idle:
-            self._reset_idle_timers(conversation_id, include_callback=False)
+            self._idle_since.pop(conversation_id, None)
         return lookup
 
-    def _observe_callback_idle_duration(
+    def _observe_reactive_idle_duration(
         self, conversation_id: str, info: host_inspect.ConversationInfo | None
     ) -> float:
-        if not host_inspect.is_conversation_ready_for_callback(info):
-            self._cb_idle_since.pop(conversation_id, None)
+        if not host_inspect.is_conversation_ready_for_reactive_turn(info):
+            self._reactive_idle_since.pop(conversation_id, None)
             return 0.0
         now_mono = self.clock()
-        since = self._cb_idle_since.setdefault(conversation_id, now_mono)
+        since = self._reactive_idle_since.setdefault(conversation_id, now_mono)
         return max(0.0, now_mono - since)
 
     def _observe_idle_duration(self, conversation_id: str, info: host_inspect.ConversationInfo | None) -> float:
@@ -344,6 +343,7 @@ class RelayDaemon:
                     release_occupancy=False,
                     ts_ms=now,
                 )
+                self._reset_idle_timers(to_id)
 
         for relay in self.store.get_sending_callbacks():
             rid = str(relay["id"])
@@ -379,6 +379,41 @@ class RelayDaemon:
                 )
                 self._reset_idle_timers(from_id)
 
+    def _drain_notify_delivery(
+        self, relay: dict[str, Any], to_info: host_inspect.ConversationInfo, now: int
+    ) -> None:
+        rid = str(relay["id"])
+        to_id = str(relay["to_id"])
+        saw_running = bool(int(relay["saw_running"]))
+        if to_info.status == host_inspect.RUNNING_STATUS:
+            if not saw_running:
+                self.store.mark_saw_running(rid, ts_ms=now)
+            return
+
+        # Recovery may have found the input marker before the host started the turn.
+        consumed = saw_running or host_inspect.has_attributed_turn_response(
+            to_id,
+            str(relay["outbound_marker"]),
+            int(relay["baseline_step_index"]),
+            to_info.app_data_dir,
+            self.app_data_dir,
+            known_own_callback_ids=self.store.get_known_callback_ids_for_owner(to_id),
+        )
+        reactive_idle_dur = self._observe_reactive_idle_duration(to_id, to_info)
+        if reactive_idle_dur < OCCUPANCY_RELEASE_IDLE_SEC:
+            return
+        if not consumed:
+            age_ms = now - int(relay["accepted_ms"] or relay["send_attempted_ms"] or relay["updated_ms"] or 0)
+            if age_ms < int(OCCUPANCY_DRAIN_FALLBACK_SEC * 1000):
+                return
+            self._log(
+                f"Releasing occupancy direction=outbound delivery_mode=notify relay_id={rid} "
+                f"status=delivered age_ms={age_ms} reason=fallback"
+            )
+        self.store.release_target_occupancy(rid, ts_ms=now)
+        self._transcript_stable.pop(rid, None)
+        self._relay_activity_sig.pop(rid, None)
+
     def _drain_occupied_recipients(self) -> None:
         """Drain the shared recipient lock. Only Target drain waits for background work."""
         now = self.wall_ms()
@@ -396,6 +431,10 @@ class RelayDaemon:
                 continue
             assert to_lookup.info is not None
             to_info = to_lookup.info
+
+            if str(relay["status"]) == "delivered" and str(relay.get("delivery_mode") or "task") == "notify":
+                self._drain_notify_delivery(relay, to_info, now)
+                continue
 
             saw_running = bool(int(relay["saw_running"]))
             if to_info.status == host_inspect.RUNNING_STATUS or to_info.not_fully_idle:
@@ -474,7 +513,7 @@ class RelayDaemon:
                     self.app_data_dir,
                     known_own_callback_ids=self.store.get_known_callback_ids_for_owner(from_id),
                 )
-            cb_idle_dur = self._observe_callback_idle_duration(from_id, from_info)
+            cb_idle_dur = self._observe_reactive_idle_duration(from_id, from_info)
             ref_ms = int(relay["callback_accepted_ms"] or relay["callback_attempted_ms"] or relay["updated_ms"] or 0)
             age_ms = now - ref_ms
 
@@ -733,7 +772,7 @@ class RelayDaemon:
             if self.store.is_recipient_occupied(from_id):
                 continue
 
-            idle_dur = self._observe_callback_idle_duration(from_id, from_info)
+            idle_dur = self._observe_reactive_idle_duration(from_id, from_info)
             if idle_dur < IDLE_DEBOUNCE_SEND_SEC:
                 continue
 
@@ -857,7 +896,10 @@ class RelayDaemon:
             if self.store.is_recipient_occupied(to_id):
                 continue
 
-            idle_dur = self._observe_idle_duration(to_id, to_info)
+            if relay.get("delivery_mode") == "notify":
+                idle_dur = self._observe_reactive_idle_duration(to_id, to_info)
+            else:
+                idle_dur = self._observe_idle_duration(to_id, to_info)
             if idle_dur < IDLE_DEBOUNCE_SEND_SEC:
                 continue
 

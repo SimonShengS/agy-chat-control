@@ -33,6 +33,25 @@ TERMINAL_STATUSES = frozenset(
 RETRYABLE_CALLBACK_PRIMARY_STATUSES = frozenset({"completed", "ambiguous", "no_reply", "timed_out"})
 
 
+def validate_delivery_mode(
+    delivery_mode: str, *, auto_reply: bool, as_user: bool, model: str,
+    require_completion_marker: bool, replace_waiting_message_id: str,
+) -> None:
+    if delivery_mode not in ("task", "notify"):
+        raise ValueError("delivery_mode must be 'task' or 'notify'")
+    if delivery_mode == "notify":
+        if auto_reply:
+            raise ValueError("delivery_mode=notify requires auto_reply=false")
+        if as_user:
+            raise ValueError("delivery_mode=notify requires as_user=false")
+        if model:
+            raise ValueError("delivery_mode=notify does not support model")
+        if require_completion_marker:
+            raise ValueError("delivery_mode=notify requires require_completion_marker=false")
+        if replace_waiting_message_id:
+            raise ValueError("delivery_mode=notify does not support replace_waiting_message_id")
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -143,6 +162,7 @@ CREATE TABLE IF NOT EXISTS relays (
     to_project_id TEXT NOT NULL DEFAULT '',
     cross_project INTEGER NOT NULL DEFAULT 0,
 
+    delivery_mode TEXT NOT NULL DEFAULT 'task',
     as_user INTEGER NOT NULL DEFAULT 1,
     model TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '',
@@ -214,6 +234,7 @@ CREATE TABLE IF NOT EXISTS daemon_state (
 """
 
 _MIGRATIONS = (
+    ("delivery_mode", "ALTER TABLE relays ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'task'"),
     ("callback_occupied", "ALTER TABLE relays ADD COLUMN callback_occupied INTEGER NOT NULL DEFAULT 0"),
     ("callback_baseline_step", "ALTER TABLE relays ADD COLUMN callback_baseline_step INTEGER NOT NULL DEFAULT -1"),
     ("callback_saw_running", "ALTER TABLE relays ADD COLUMN callback_saw_running INTEGER NOT NULL DEFAULT 0"),
@@ -364,6 +385,18 @@ class RelayStore:
         with self._tx(write=False) as con:
             return self._is_recipient_occupied(con, recipient_id)
 
+    def get_occupied_recipients(self, recipient_ids: list[str]) -> set[str]:
+        if not recipient_ids:
+            return set()
+        placeholders = ",".join("?" for _ in recipient_ids)
+        sql = f"""SELECT to_id FROM relays WHERE to_id IN ({placeholders})
+                    AND (target_occupied = 1 OR status IN ('sending', 'waiting_reply'))
+                  UNION ALL
+                  SELECT from_id FROM relays WHERE from_id IN ({placeholders})
+                    AND (callback_occupied = 1 OR callback_status = 'sending')"""
+        with self._tx(write=False) as con:
+            return {row[0] for row in con.execute(sql, recipient_ids + recipient_ids)}
+
     def get_known_callback_ids_for_owner(self, owner_id: str) -> set[str]:
         """Return relay IDs owned by owner_id that have or had callback notifications."""
         with self._tx(write=False) as con:
@@ -426,7 +459,7 @@ class RelayStore:
         """Return caller-owned relays actually blocking this request (respecting queue order)."""
         if current_row is None:
             rows = con.execute(
-                """SELECT id, status, require_completion_marker, target_occupied, accepted_ms, created_ms
+                """SELECT id, status, delivery_mode, require_completion_marker, target_occupied, accepted_ms, created_ms
                    FROM relays WHERE from_id = ? AND to_id = ?
                      AND (target_occupied = 1 OR status IN ('queued', 'sending', 'waiting_reply'))
                    ORDER BY created_ms ASC, rowid ASC""",
@@ -443,7 +476,7 @@ class RelayStore:
                 else int(con.execute("SELECT rowid FROM relays WHERE id = ?", (cur_id,)).fetchone()[0])
             )
             rows = con.execute(
-                """SELECT id, status, require_completion_marker, target_occupied, accepted_ms, created_ms
+                """SELECT id, status, delivery_mode, require_completion_marker, target_occupied, accepted_ms, created_ms
                    FROM relays WHERE from_id = ? AND to_id = ? AND id != ?
                      AND (
                          target_occupied = 1
@@ -457,6 +490,7 @@ class RelayStore:
             {
                 "message_id": row["id"],
                 "status": row["status"],
+                "delivery_mode": row["delivery_mode"],
                 "require_completion_marker": bool(row["require_completion_marker"]),
                 "target_occupied": bool(row["target_occupied"]),
                 "blocking_kind": "queued_ahead" if row["status"] == "queued" else "active_or_occupied",
@@ -474,7 +508,8 @@ class RelayStore:
         to_project_id: str,
         cross_project: bool,
         raw_message: str,
-        as_user: bool = True,
+        delivery_mode: str = "task",
+        as_user: bool | None = None,
         model: str = "",
         title: str = "",
         auto_reply: bool = True,
@@ -500,6 +535,13 @@ class RelayStore:
         Returns (row_or_None, deduplicated, queue_position, busy_reasons, blocking_relays).
         """
         now = ts_ms if ts_ms is not None else now_ms()
+        if as_user is None:
+            as_user = delivery_mode == "task"
+        validate_delivery_mode(
+            delivery_mode, auto_reply=auto_reply, as_user=as_user, model=model,
+            require_completion_marker=require_completion_marker,
+            replace_waiting_message_id=replace_waiting_message_id,
+        )
         req_id = (request_id or "").strip()
         parent_id = (parent_message_id or "").strip()
         replace_id = replace_waiting_message_id.strip()
@@ -522,6 +564,7 @@ class RelayStore:
                     same_semantics = (
                         str(dup["to_id"]) == to_id
                         and str(dup["raw_message"]) == raw_message
+                        and str(dup["delivery_mode"]) == delivery_mode
                         and bool(int(dup["as_user"])) == bool(as_user)
                         and str(dup["model"]) == model
                         and str(dup["title"]) == title
@@ -622,12 +665,12 @@ class RelayStore:
                 """INSERT INTO relays(
                     id, request_id, chain_id, parent_message_id, hop_count,
                     from_id, to_id, from_project_id, to_project_id, cross_project,
-                    as_user, model, title, auto_reply, timeout_sec, callback_timeout_sec,
+                    delivery_mode, as_user, model, title, auto_reply, timeout_sec, callback_timeout_sec,
                     queue_timeout_sec, if_target_busy, replace_waiting_message_id, require_completion_marker,
                     completion_marker, idle_grace_sec, reply_max_chars,
                     raw_message, outbound_marker, outbound_wire_text,
                     status, callback_status, target_occupied, callback_occupied, created_ms, updated_ms
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     relay_id,
                     req_id,
@@ -639,6 +682,7 @@ class RelayStore:
                     from_project_id,
                     to_project_id,
                     1 if cross_project else 0,
+                    delivery_mode,
                     1 if as_user else 0,
                     model,
                     title,
