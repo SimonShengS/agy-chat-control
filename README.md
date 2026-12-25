@@ -92,11 +92,24 @@ python scripts/sync_plugin.py
 | Tool | Purpose | Key Parameters |
 |---|---|---|
 | `list_conversations` | Discover candidate target conversations | `from_conversation_id` *(req)*, `query`, `include_cross_project=false`, `include_subagents=false`, `include_archived=false`, `limit=20` |
-| `send_to_conversation` | Queue a message to another conversation (non-blocking) | `from_conversation_id` *(req)*, `to_conversation_id` *(req)*, `message` *(req)*, `as_user=true`, `model=""`, `title=""`, `auto_reply=true`, `require_completion_marker=false`, `idle_grace_sec`, `allow_cross_project=false`, `timeout_sec=600`, `callback_timeout_sec=1800`, `queue_timeout_sec=1800`, `if_target_busy="queue"`, `reply_max_chars=4000`, `request_id=""`, `parent_message_id=""` |
+| `send_to_conversation` | Queue a message to another conversation (non-blocking) | `from_conversation_id` *(req)*, `to_conversation_id` *(req)*, `message` *(req)*, `as_user=true`, `model=""`, `title=""`, `auto_reply=true`, `require_completion_marker=false`, `idle_grace_sec`, `allow_cross_project=false`, `timeout_sec=600`, `callback_timeout_sec=1800`, `queue_timeout_sec=1800`, `if_target_busy="queue"`, `replace_waiting_message_id=""`, `reply_max_chars=4000`, `request_id=""`, `parent_message_id=""` |
 | `get_relay_status` | Inspect relay status, callback status, reply & Sidecar health | `from_conversation_id` *(req)*, `message_id=""`, `include_full_reply=false`, `limit=10` |
 | `cancel_relay` | Cancel a queued relay or stop waiting for reply callback | `from_conversation_id` *(req)*, `message_id` *(req)* |
 | `retry_callback` | Safely re-queue an unattempted timed-out callback | `from_conversation_id` *(req)*, `message_id` *(req)*, `callback_timeout_sec` |
 | `peek_conversations` | Batch read-only probe of up to 30 conversations (status, latest reply preview & relay state) | `from_conversation_id` *(req)*, `conversation_ids` *(req)*, `include_last_reply=true`, `last_reply_max_chars=800`, `allow_cross_project=false` |
+
+### Scheduling and stalled requests in v0.2.1
+
+| Recipient role | Delivery and release |
+|---|---|
+| Target of an ordinary message | Delivery, completion and release require stable `IDLE` with `not_fully_idle=false`. Unresolved async work keeps the target occupied. |
+| Origin receiving a callback | Stable `IDLE` permits `SYSTEM_MESSAGE` callbacks even with `not_fully_idle=true`. A schedule or background job can remain active. Actual `RUNNING` blocks both delivery and release. |
+
+**Avoid nested waits** such as `A -> M -> B`. While A's request occupies M in `waiting_reply`, B's callback to M must wait for the same recipient slot. Where possible, have A contact both workers directly.
+
+`send_to_conversation` returns `target_idle` (strict host state) and `blocking_relays` on acceptance and busy rejection. The list shows only your other requests to that target, including queued messages and cancelled requests still holding the slot. Other callers' IDs stay private, so `busy_reasons` can include `relay_occupied` even when the list is empty.
+
+To supersede a stalled wait, send the new message with `if_target_busy="queue"` and `replace_waiting_message_id="<old message_id>"`. The old request must still belong to you, target the same conversation and hold its slot in `waiting_reply`. The target must be fully idle with a readable, consistent transcript, evidence of consumption and no unresolved async work. Success returns `replaced_waiting_message_id`. Cancellation of the old wait and enqueueing the new message are atomic. Prior work remains in effect and delivery waits for the Sidecar to release the old slot. For safe retries, reuse the same `request_id` and parameters, including the old ID.
 
 ### Usage Examples (Master Controller Prompts)
 
@@ -190,11 +203,24 @@ python scripts/sync_plugin.py
 | 工具名 | 作用 | 核心参数 |
 |---|---|---|
 | `list_conversations` | 发现可发送的目标会话 | `from_conversation_id`（必填）, `query`, `include_cross_project=false`, `include_subagents=false`, `include_archived=false`, `limit=20` |
-| `send_to_conversation` | 向目标会话入队发消息（非阻塞） | `from_conversation_id`（必填）, `to_conversation_id`（必填）, `message`（必填）, `as_user=true`, `model=""`, `title=""`, `auto_reply=true`, `require_completion_marker=false`, `idle_grace_sec`, `allow_cross_project=false`, `timeout_sec=600`, `callback_timeout_sec=1800`, `queue_timeout_sec=1800`, `if_target_busy="queue"`, `reply_max_chars=4000`, `request_id=""`, `parent_message_id=""` |
+| `send_to_conversation` | 向目标会话入队发消息（非阻塞） | `from_conversation_id`（必填）, `to_conversation_id`（必填）, `message`（必填）, `as_user=true`, `model=""`, `title=""`, `auto_reply=true`, `require_completion_marker=false`, `idle_grace_sec`, `allow_cross_project=false`, `timeout_sec=600`, `callback_timeout_sec=1800`, `queue_timeout_sec=1800`, `if_target_busy="queue"`, `replace_waiting_message_id=""`, `reply_max_chars=4000`, `request_id=""`, `parent_message_id=""` |
 | `get_relay_status` | 查询投递/回传状态、完整回复与 Sidecar 健康度 | `from_conversation_id`（必填）, `message_id=""`, `include_full_reply=false`, `limit=10` |
 | `cancel_relay` | 撤回未投递的排队消息，或停止继续监听回传 | `from_conversation_id`（必填）, `message_id`（必填） |
 | `retry_callback` | 安全补投因主控繁忙而未尝试即超时的回调 | `from_conversation_id`（必填）, `message_id`（必填）, `callback_timeout_sec` |
 | `peek_conversations` | 批量只读探针（最多 30 个会话），一次查状态、最新回复摘要与关联 relay | `from_conversation_id`（必填）, `conversation_ids`（必填）, `include_last_reply=true`, `last_reply_max_chars=800`, `allow_cross_project=false` |
+
+### v0.2.1 调度与停滞请求处理
+
+| 接收方角色 | 投递与占用释放条件 |
+|---|---|
+| 普通消息的目标会话（Target） | 投递、完工和释放均要求稳定 `IDLE` 且 `not_fully_idle=false`。异步任务未结束时保留目标占用。 |
+| 接收回调的主控会话（Origin） | 稳定 `IDLE` 时，即使 `schedule` 或后台任务使 `not_fully_idle=true`，仍可接收和释放 `SYSTEM_MESSAGE` 回调。真实 `RUNNING` 期间两者均暂停。 |
+
+**避免 `A -> M -> B` 嵌套等待**。若 A 发给 M 的请求仍在 `waiting_reply`，B 回给 M 的消息也要等 M 的同一个接收槽位释放。可行时由 A 分别向 M 和 B 派发任务。
+
+`send_to_conversation` 在接受请求和因忙拒绝时都返回 `target_idle`（宿主严格空闲状态）和 `blocking_relays`。列表仅显示当前发起方发往同一目标的其他请求，包括排队记录、已取消但仍占用目标的记录。其他发起方的消息 ID 不会公开，因此列表为空时，`busy_reasons` 仍可能包含 `relay_occupied`。
+
+确需替换停滞的等待时，发送新消息并指定 `if_target_busy="queue"` 和 `replace_waiting_message_id="<旧 message_id>"`。旧请求须由当前发起方发往同一目标，仍为 `waiting_reply` 且占用目标。目标须严格空闲，转录可读且一致，有旧请求已被消费的证据，无未决异步任务。成功时返回 `replaced_waiting_message_id`。取消旧等待与新消息入队在同一事务中完成，无法撤销目标已执行的操作，新消息仍需等待 Sidecar 安全释放旧占用。重试时应沿用相同的 `request_id` 和全部参数，包括旧消息 ID。
 
 ### 典型使用方式（主控会话示例）
 

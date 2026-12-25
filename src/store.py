@@ -152,6 +152,7 @@ CREATE TABLE IF NOT EXISTS relays (
     callback_retry_timeout_sec INTEGER,
     queue_timeout_sec INTEGER NOT NULL DEFAULT 1800,
     if_target_busy TEXT NOT NULL DEFAULT 'queue',
+    replace_waiting_message_id TEXT NOT NULL DEFAULT '',
     require_completion_marker INTEGER NOT NULL DEFAULT 0,
     completion_marker TEXT NOT NULL DEFAULT '',
     idle_grace_sec INTEGER,
@@ -218,6 +219,7 @@ _MIGRATIONS = (
     ("callback_saw_running", "ALTER TABLE relays ADD COLUMN callback_saw_running INTEGER NOT NULL DEFAULT 0"),
     ("queue_timeout_sec", "ALTER TABLE relays ADD COLUMN queue_timeout_sec INTEGER NOT NULL DEFAULT 1800"),
     ("if_target_busy", "ALTER TABLE relays ADD COLUMN if_target_busy TEXT NOT NULL DEFAULT 'queue'"),
+    ("replace_waiting_message_id", "ALTER TABLE relays ADD COLUMN replace_waiting_message_id TEXT NOT NULL DEFAULT ''"),
     ("require_completion_marker", "ALTER TABLE relays ADD COLUMN require_completion_marker INTEGER NOT NULL DEFAULT 0"),
     ("completion_marker", "ALTER TABLE relays ADD COLUMN completion_marker TEXT NOT NULL DEFAULT ''"),
     ("idle_grace_sec", "ALTER TABLE relays ADD COLUMN idle_grace_sec INTEGER"),
@@ -390,6 +392,79 @@ class RelayStore:
                     latest[tid] = dict(row)
         return latest
 
+    def has_request_id(self, from_id: str, request_id: str) -> bool:
+        """Only used to skip replacement preflight. Enqueue checks semantics under the write lock."""
+        with self._tx() as con:
+            return con.execute(
+                "SELECT 1 FROM relays WHERE from_id = ? AND request_id = ?",
+                (from_id, request_id),
+            ).fetchone() is not None
+
+    @staticmethod
+    def _has_queued_ahead(
+        con: sqlite3.Connection, to_id: str, relay_id: str, created_ms: int, rowid: int
+    ) -> bool:
+        row = con.execute(
+            """SELECT 1 FROM relays
+               WHERE to_id = ? AND id != ? AND status = 'queued'
+                 AND (created_ms < ? OR (created_ms = ? AND rowid < ?))
+               LIMIT 1""",
+            (to_id, relay_id, created_ms, created_ms, rowid),
+        ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def _get_caller_blocking_relays(
+        con: sqlite3.Connection,
+        from_id: str,
+        to_id: str,
+        *,
+        current_row: sqlite3.Row | dict[str, Any] | None = None,
+        current_rowid: int | None = None,
+        now: int,
+    ) -> list[dict[str, Any]]:
+        """Return caller-owned relays actually blocking this request (respecting queue order)."""
+        if current_row is None:
+            rows = con.execute(
+                """SELECT id, status, require_completion_marker, target_occupied, accepted_ms, created_ms
+                   FROM relays WHERE from_id = ? AND to_id = ?
+                     AND (target_occupied = 1 OR status IN ('queued', 'sending', 'waiting_reply'))
+                   ORDER BY created_ms ASC, rowid ASC""",
+                (from_id, to_id),
+            )
+        else:
+            if str(current_row["status"]) != "queued":
+                return []
+            cur_id = str(current_row["id"])
+            cur_created = int(current_row["created_ms"])
+            cur_rowid = (
+                int(current_rowid)
+                if current_rowid is not None
+                else int(con.execute("SELECT rowid FROM relays WHERE id = ?", (cur_id,)).fetchone()[0])
+            )
+            rows = con.execute(
+                """SELECT id, status, require_completion_marker, target_occupied, accepted_ms, created_ms
+                   FROM relays WHERE from_id = ? AND to_id = ? AND id != ?
+                     AND (
+                         target_occupied = 1
+                         OR status IN ('sending', 'waiting_reply')
+                         OR (status = 'queued' AND (created_ms < ? OR (created_ms = ? AND rowid < ?)))
+                     )
+                   ORDER BY created_ms ASC, rowid ASC""",
+                (from_id, to_id, cur_id, cur_created, cur_created, cur_rowid),
+            )
+        return [
+            {
+                "message_id": row["id"],
+                "status": row["status"],
+                "require_completion_marker": bool(row["require_completion_marker"]),
+                "target_occupied": bool(row["target_occupied"]),
+                "blocking_kind": "queued_ahead" if row["status"] == "queued" else "active_or_occupied",
+                "age_sec": max(0, now - (row["accepted_ms"] or row["created_ms"])) / 1000,
+            }
+            for row in rows
+        ]
+
     def enqueue_relay(
         self,
         *,
@@ -407,6 +482,8 @@ class RelayStore:
         callback_timeout_sec: int | None = None,
         queue_timeout_sec: int | None = None,
         if_target_busy: str = "queue",
+        replace_waiting_message_id: str = "",
+        replace_observed_input_step: int | None = None,
         require_completion_marker: bool = False,
         idle_grace_sec: int | None = None,
         reply_max_chars: int = DEFAULT_REPLY_MAX_CHARS,
@@ -417,14 +494,15 @@ class RelayStore:
         rate_window_sec: int | None = None,
         rate_max_sends: int | None = None,
         ts_ms: int | None = None,
-    ) -> tuple[dict[str, Any] | None, bool, int, list[str]]:
+    ) -> tuple[dict[str, Any] | None, bool, int, list[str], list[dict[str, Any]]]:
         """Atomically enqueue a relay with strict idempotency, busy-policy, hop budget, and pair rate limit.
 
-        Returns (row_dict_or_None_if_rejected_busy, deduplicated, queue_position, busy_reasons).
+        Returns (row_or_None, deduplicated, queue_position, busy_reasons, blocking_relays).
         """
         now = ts_ms if ts_ms is not None else now_ms()
         req_id = (request_id or "").strip()
         parent_id = (parent_message_id or "").strip()
+        replace_id = replace_waiting_message_id.strip()
         cb_timeout = (
             int(callback_timeout_sec) if callback_timeout_sec is not None else get_callback_timeout_sec()
         )
@@ -437,7 +515,7 @@ class RelayStore:
         with self._tx(write=True) as con:
             if req_id:
                 dup = con.execute(
-                    "SELECT * FROM relays WHERE from_id = ? AND request_id = ?",
+                    "SELECT rowid AS _rowid, * FROM relays WHERE from_id = ? AND request_id = ?",
                     (from_id, req_id),
                 ).fetchone()
                 if dup is not None:
@@ -454,6 +532,7 @@ class RelayStore:
                         and int(dup["callback_timeout_sec"]) == cb_timeout
                         and int(dup["queue_timeout_sec"]) == q_timeout
                         and str(dup["if_target_busy"]) == busy_policy
+                        and str(dup["replace_waiting_message_id"]) == replace_id
                         and bool(int(dup["require_completion_marker"])) == bool(require_completion_marker)
                         and dup["idle_grace_sec"] == idle_grace_sec
                         and int(dup["reply_max_chars"]) == int(reply_max_chars)
@@ -463,10 +542,24 @@ class RelayStore:
                             f"request_id conflict: '{req_id}' was already used with different target or parameters "
                             f"(existing message_id={dup['id']}). Use a fresh request_id."
                         )
+                    dup_dict = {k: dup[k] for k in dup.keys() if k != "_rowid"}
+                    dup_rowid = int(dup["_rowid"])
                     pos = self._queue_position(con, str(dup["to_id"]), str(dup["id"]))
-                    return dict(dup), True, pos, []
+                    dup_reasons: list[str] = []
+                    if str(dup["status"]) == "queued":
+                        dup_reasons.extend(host_busy_reasons or [])
+                        if self._is_recipient_occupied(con, to_id):
+                            dup_reasons.append("relay_occupied")
+                        if self._has_queued_ahead(con, to_id, str(dup["id"]), int(dup["created_ms"]), dup_rowid):
+                            dup_reasons.append("relay_queued")
+                    blockers = self._get_caller_blocking_relays(
+                        con, from_id, to_id, current_row=dup_dict, current_rowid=dup_rowid, now=now
+                    )
+                    return dup_dict, True, pos, dup_reasons, blockers
 
             if busy_policy == "reject":
+                if replace_id:
+                    raise ValueError("replace_waiting_message_id is only supported with if_target_busy='queue'")
                 reasons = list(host_busy_reasons or [])
                 if self._is_recipient_occupied(con, to_id):
                     reasons.append("relay_occupied")
@@ -474,7 +567,7 @@ class RelayStore:
                     reasons.append("relay_queued")
                 if reasons:
                     # Do NOT insert row and do NOT consume pair rate limit!
-                    return None, False, 0, reasons
+                    return None, False, 0, reasons, self._get_caller_blocking_relays(con, from_id, to_id, now=now)
 
             chain_id = uuid.uuid4().hex[:16]
             hop_count = 1
@@ -505,6 +598,22 @@ class RelayStore:
                     f"Rate limit exceeded: {recent_count} relays from {from_id} to {to_id} in last {win_sec}s"
                 )
 
+            if replace_id:
+                # Logical cancellation only. Preserve observed input evidence so Sidecar drain fails closed on regression.
+                updated = con.execute(
+                    """UPDATE relays
+                       SET status = 'cancelled', callback_status = 'none',
+                           input_step_index = COALESCE(input_step_index, ?),
+                           error = 'cancelled_by_caller_replaced', updated_ms = ?
+                       WHERE id = ? AND from_id = ? AND to_id = ?
+                         AND status = 'waiting_reply' AND target_occupied = 1""",
+                    (replace_observed_input_step, now, replace_id, from_id, to_id),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError(
+                        "replace_waiting_message_id must identify an occupied waiting_reply for this caller and target"
+                    )
+
             relay_id = uuid.uuid4().hex[:16]
             marker, done_marker, wire_text = build_outbound_wire_text(
                 relay_id, raw_message, require_completion_marker=require_completion_marker
@@ -514,11 +623,11 @@ class RelayStore:
                     id, request_id, chain_id, parent_message_id, hop_count,
                     from_id, to_id, from_project_id, to_project_id, cross_project,
                     as_user, model, title, auto_reply, timeout_sec, callback_timeout_sec,
-                    queue_timeout_sec, if_target_busy, require_completion_marker,
+                    queue_timeout_sec, if_target_busy, replace_waiting_message_id, require_completion_marker,
                     completion_marker, idle_grace_sec, reply_max_chars,
                     raw_message, outbound_marker, outbound_wire_text,
                     status, callback_status, target_occupied, callback_occupied, created_ms, updated_ms
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     relay_id,
                     req_id,
@@ -538,6 +647,7 @@ class RelayStore:
                     cb_timeout,
                     q_timeout,
                     busy_policy,
+                    replace_id,
                     1 if require_completion_marker else 0,
                     done_marker,
                     idle_grace_sec,
@@ -553,9 +663,19 @@ class RelayStore:
                     now,
                 ),
             )
-            row = con.execute("SELECT * FROM relays WHERE id = ?", (relay_id,)).fetchone()
+            row = con.execute("SELECT rowid AS _rowid, * FROM relays WHERE id = ?", (relay_id,)).fetchone()
+            row_dict = {k: row[k] for k in row.keys() if k != "_rowid"}
+            row_rowid = int(row["_rowid"])
             pos = self._queue_position(con, to_id, relay_id)
-            return dict(row), False, pos, []
+            queued_reasons = list(host_busy_reasons or [])
+            if self._is_recipient_occupied(con, to_id):
+                queued_reasons.append("relay_occupied")
+            if self._has_queued_ahead(con, to_id, relay_id, int(row["created_ms"]), row_rowid):
+                queued_reasons.append("relay_queued")
+            blockers = self._get_caller_blocking_relays(
+                con, from_id, to_id, current_row=row_dict, current_rowid=row_rowid, now=now
+            )
+            return row_dict, False, pos, queued_reasons, blockers
 
     @staticmethod
     def _queue_position(con: sqlite3.Connection, to_id: str, relay_id: str) -> int:

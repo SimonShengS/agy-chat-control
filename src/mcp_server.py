@@ -1,4 +1,4 @@
-"""Pure Python stdlib MCP stdio server (UTF-8 NDJSON) for agy-chat-control v0.2.0."""
+"""Pure Python stdlib MCP stdio server (UTF-8 NDJSON) for agy-chat-control v0.2.1."""
 from __future__ import annotations
 
 import json
@@ -31,6 +31,7 @@ from config import (
     PEEK_MAX_REPLY_CHARS,
     PEEK_MIN_REPLY_CHARS,
     PEEK_TOTAL_CHARS_BUDGET,
+    SERVER_VERSION,
     AgentApiCommand,
     check_cmdline_length,
     get_app_data_dir,
@@ -45,7 +46,6 @@ from store import RelayStore, build_outbound_wire_text
 
 
 SERVER_NAME = "agy-chat-control"
-SERVER_VERSION = "0.2.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
 
@@ -173,6 +173,15 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "enum": ["queue", "reject"],
                     "description": "'queue' (default) waits for target IDLE; 'reject' refuses immediately without queueing or consuming rate limit.",
                     "default": "queue",
+                },
+                "replace_waiting_message_id": {
+                    "type": "string",
+                    "description": (
+                        "Only with if_target_busy='queue'. Explicitly replace a stalled waiting_reply "
+                        "from this caller to the same target. The Sidecar retains and safely drains "
+                        "the old physical occupancy before sending the new message."
+                    ),
+                    "default": "",
                 },
                 "reply_max_chars": {
                     "type": "integer",
@@ -390,6 +399,7 @@ class RelayToolService:
             "callback_retry_timeout_sec": row.get("callback_retry_timeout_sec"),
             "queue_timeout_sec": row["queue_timeout_sec"],
             "if_target_busy": row["if_target_busy"],
+            "replace_waiting_message_id": row.get("replace_waiting_message_id", ""),
             "cross_project": bool(row["cross_project"]),
             "status": row["status"],
             "callback_status": row["callback_status"],
@@ -460,6 +470,28 @@ class RelayToolService:
             ],
         }
 
+    def _validate_replacement(
+        self, from_id: str, to_id: str, replace_id: str, to_info: host_inspect.ConversationInfo
+    ) -> int | None:
+        old = self.store.get_relay(from_id, replace_id)
+        if not old or old["to_id"] != to_id or old["status"] != "waiting_reply" or not old["target_occupied"]:
+            raise ValueError(
+                "replace_waiting_message_id must identify an occupied waiting_reply for this caller and target"
+            )
+        if not host_inspect.is_conversation_idle(to_info):
+            raise ValueError("replace_waiting_message_id requires a fully idle target")
+        ok_tx, tx_reason, observed_step = host_inspect.verify_waiting_relay_safe_to_replace(
+            to_id,
+            int(old["baseline_step_index"]),
+            str(old["outbound_marker"]),
+            to_info.app_data_dir,
+            self.app_data_dir,
+            input_step_index=old["input_step_index"],
+        )
+        if not ok_tx:
+            raise ValueError(f"replace_waiting_message_id is unsafe: {tx_reason}")
+        return observed_step
+
     def handle_send_to_conversation(self, args: dict[str, Any]) -> dict[str, Any]:
         from_id = self._require_str(args, "from_conversation_id")
         to_id = self._require_str(args, "to_conversation_id")
@@ -478,6 +510,7 @@ class RelayToolService:
         idle_grace_sec = self._optional_nullable_int(args, "idle_grace_sec")
         allow_cross = self._optional_bool(args, "allow_cross_project", False)
         if_target_busy = self._optional_str(args, "if_target_busy", "queue")
+        replace_id = self._optional_str(args, "replace_waiting_message_id", "")
         request_id = self._optional_str(args, "request_id", "")
         parent_id = self._optional_str(args, "parent_message_id", "")
 
@@ -489,6 +522,8 @@ class RelayToolService:
             raise ValueError("Parameter 'require_completion_marker' requires auto_reply=true.")
         if if_target_busy not in ("queue", "reject"):
             raise ValueError("Parameter 'if_target_busy' must be 'queue' or 'reject'.")
+        if replace_id and if_target_busy == "reject":
+            raise ValueError("replace_waiting_message_id is only supported with if_target_busy='queue'")
 
         timeout_sec = self._optional_int(args, "timeout_sec", DEFAULT_TIMEOUT_SEC)
         if not (MIN_TIMEOUT_SEC <= timeout_sec <= MAX_TIMEOUT_SEC):
@@ -576,7 +611,19 @@ class RelayToolService:
         if to_info.not_fully_idle:
             host_busy_reasons.append("host_not_fully_idle")
 
-        row, dedup, q_pos, busy_reasons = self.store.enqueue_relay(
+        target_idle = host_inspect.is_conversation_idle(to_info)
+        observed_replace_step: int | None = None
+        # A replay refers to an already cancelled relay. Enqueue still checks all request semantics.
+        if replace_id and not (request_id and self.store.has_request_id(from_id, request_id)):
+            try:
+                observed_replace_step = self._validate_replacement(from_id, to_id, replace_id, to_info)
+            except ValueError:
+                # A concurrent replay may have committed while we read the old relay or transcript.
+                # Only an existing request can proceed to the transactional semantics check.
+                if not request_id or not self.store.has_request_id(from_id, request_id):
+                    raise
+
+        row, dedup, q_pos, busy_reasons, blocking_relays = self.store.enqueue_relay(
             from_id=from_id,
             to_id=to_id,
             from_project_id=from_info.project_id,
@@ -591,6 +638,8 @@ class RelayToolService:
             callback_timeout_sec=callback_timeout_sec,
             queue_timeout_sec=queue_timeout_sec,
             if_target_busy=if_target_busy,
+            replace_waiting_message_id=replace_id,
+            replace_observed_input_step=observed_replace_step,
             require_completion_marker=req_completion_marker,
             idle_grace_sec=idle_grace_sec,
             reply_max_chars=reply_max_chars,
@@ -604,6 +653,8 @@ class RelayToolService:
                 "accepted": False,
                 "rejected_reason": "target_busy",
                 "busy_reasons": busy_reasons,
+                "target_idle": target_idle,
+                "blocking_relays": blocking_relays,
                 "to_conversation_id": to_id,
                 "target_status": to_info.status,
                 "not_fully_idle": to_info.not_fully_idle,
@@ -613,7 +664,7 @@ class RelayToolService:
                 "sidecar_alive": True,
             }
 
-        return {
+        result = {
             "accepted": True,
             "message_id": row["id"],
             "request_id": row["request_id"],
@@ -628,6 +679,10 @@ class RelayToolService:
             "callback_timeout_sec": row["callback_timeout_sec"],
             "queue_timeout_sec": row["queue_timeout_sec"],
             "if_target_busy": row["if_target_busy"],
+            "replace_waiting_message_id": row["replace_waiting_message_id"],
+            "target_idle": target_idle,
+            "busy_reasons": busy_reasons,
+            "blocking_relays": blocking_relays,
             "sidecar_alive": True,
             "target_status": to_info.status,
             "target_title": to_info.title,
@@ -638,6 +693,14 @@ class RelayToolService:
                 else "Fire-and-forget queued; check get_relay_status if you need delivery confirmation."
             ),
         }
+        if blocking_relays and row["status"] == "queued":
+            result["next_step"] = (
+                "Queued, not yet sent. Check each blocking message_id with get_relay_status if needed. "
+                + result["next_step"]
+            )
+        if replace_id:
+            result["replaced_waiting_message_id"] = row["replace_waiting_message_id"]
+        return result
 
     def handle_get_relay_status(self, args: dict[str, Any]) -> dict[str, Any]:
         from_id = self._require_str(args, "from_conversation_id")

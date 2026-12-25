@@ -202,6 +202,7 @@ class RelayDaemon:
         self._in_flight: dict[tuple[str, str], _InFlightJob] = {}
         self._last_heartbeat_mono: float = -1e9
         self._idle_since: dict[str, float] = {}
+        self._cb_idle_since: dict[str, float] = {}
         self._transcript_stable: dict[str, tuple[int, float]] = {}
         self._relay_activity_sig: dict[str, tuple[int | None, int | None, int | None]] = {}
 
@@ -213,6 +214,31 @@ class RelayDaemon:
 
     def _log(self, msg: str) -> None:
         print(f"[agy-chat-control-sidecar] {msg}", file=sys.stderr, flush=True)
+
+    def _reset_idle_timers(self, conversation_id: str, *, include_callback: bool = True) -> None:
+        self._idle_since.pop(conversation_id, None)
+        if include_callback:
+            self._cb_idle_since.pop(conversation_id, None)
+
+    def _lookup_conversation(self, conversation_id: str) -> host_inspect.HostLookupResult:
+        lookup = host_inspect.lookup_conversation(conversation_id, self.app_data_dir)
+        info = lookup.info
+        # Invalidate both observations even if a later lock or project check skips dispatch.
+        if info is None or info.killed or info.status == host_inspect.RUNNING_STATUS:
+            self._reset_idle_timers(conversation_id)
+        elif info.not_fully_idle:
+            self._reset_idle_timers(conversation_id, include_callback=False)
+        return lookup
+
+    def _observe_callback_idle_duration(
+        self, conversation_id: str, info: host_inspect.ConversationInfo | None
+    ) -> float:
+        if not host_inspect.is_conversation_ready_for_callback(info):
+            self._cb_idle_since.pop(conversation_id, None)
+            return 0.0
+        now_mono = self.clock()
+        since = self._cb_idle_since.setdefault(conversation_id, now_mono)
+        return max(0.0, now_mono - since)
 
     def _observe_idle_duration(self, conversation_id: str, info: host_inspect.ConversationInfo | None) -> float:
         now_mono = self.clock()
@@ -259,7 +285,7 @@ class RelayDaemon:
                     self._log(f"Unconfirmed outbound stdout relay={job.relay_id}: {resp_err}")
                     continue
                 self.store.mark_outbound_accepted(job.relay_id, job.auto_reply, ts_ms=now)
-                self._idle_since.pop(job.recipient_id, None)
+                self._reset_idle_timers(job.recipient_id)
             else:
                 if proc.returncode != 0:
                     err_msg = (proc.stderr or proc.stdout or f"exit_{proc.returncode}").strip()[:300]
@@ -279,7 +305,7 @@ class RelayDaemon:
                 self.store.mark_callback_result(
                     job.relay_id, "sending", "accepted", keep_occupied=True, ts_ms=now
                 )
-                self._idle_since.pop(job.recipient_id, None)
+                self._reset_idle_timers(job.recipient_id)
 
     def _recover_sending_states(self) -> None:
         now = self.wall_ms()
@@ -292,7 +318,7 @@ class RelayDaemon:
             wire_text = str(relay["outbound_wire_text"])
             marker = str(relay["outbound_marker"])
             attempted = int(relay["send_attempted_ms"] or 0)
-            to_lookup = host_inspect.lookup_conversation(to_id, self.app_data_dir)
+            to_lookup = self._lookup_conversation(to_id)
             if to_lookup.state == "read_error":
                 continue
             conv_app_dir = to_lookup.info.app_data_dir if to_lookup.info else ""
@@ -304,6 +330,7 @@ class RelayDaemon:
             if found_step is not None or found_in_events:
                 self._log(f"Recovered accepted outbound relay={rid} (tx={found_step is not None}, events={found_in_events})")
                 self.store.mark_outbound_accepted(rid, bool(int(relay["auto_reply"])), ts_ms=now)
+                self._reset_idle_timers(to_id)
                 if found_step is not None:
                     self.store.record_input_step(rid, found_step, ts_ms=now)
                 continue
@@ -326,7 +353,7 @@ class RelayDaemon:
             wire_text = str(relay["callback_wire_text"])
             marker = str(relay["callback_marker"])
             attempted = int(relay["callback_attempted_ms"] or 0)
-            from_lookup = host_inspect.lookup_conversation(from_id, self.app_data_dir)
+            from_lookup = self._lookup_conversation(from_id)
             if from_lookup.state == "read_error":
                 continue
             conv_app_dir = from_lookup.info.app_data_dir if from_lookup.info else ""
@@ -338,6 +365,7 @@ class RelayDaemon:
             if found_step is not None or found_in_events:
                 self._log(f"Recovered accepted callback relay={rid} (tx={found_step is not None}, events={found_in_events})")
                 self.store.mark_callback_result(rid, "sending", "accepted", keep_occupied=True, ts_ms=now)
+                self._reset_idle_timers(from_id)
                 continue
             if now - attempted >= int(RECOVERY_GRACE_SEC * 1000):
                 self._log(f"Callback relay={rid} unconfirmed after grace; marking callback_status=unknown")
@@ -349,15 +377,16 @@ class RelayDaemon:
                     keep_occupied=True,
                     ts_ms=now,
                 )
+                self._reset_idle_timers(from_id)
 
     def _drain_occupied_recipients(self) -> None:
-        """Symmetrically drain outbound target occupancy and callback occupancy, accounting for unresolved async tasks."""
+        """Drain the shared recipient lock. Only Target drain waits for background work."""
         now = self.wall_ms()
 
         for relay in self.store.get_occupied_terminal_targets():
             rid = str(relay["id"])
             to_id = str(relay["to_id"])
-            to_lookup = host_inspect.lookup_conversation(to_id, self.app_data_dir)
+            to_lookup = self._lookup_conversation(to_id)
             if to_lookup.state == "read_error":
                 continue
             if to_lookup.state == "not_found" or (to_lookup.info is not None and to_lookup.info.killed):
@@ -372,10 +401,10 @@ class RelayDaemon:
             if to_info.status == host_inspect.RUNNING_STATUS or to_info.not_fully_idle:
                 if not saw_running:
                     self.store.mark_saw_running(rid, ts_ms=now)
-                self._idle_since.pop(to_id, None)
                 continue
 
-            consumed = saw_running or (relay["input_step_index"] is not None)
+            known_input_step: int | None = relay["input_step_index"]
+            consumed = saw_running or (known_input_step is not None)
             if not consumed:
                 found_step = host_inspect.find_marker_in_transcript(
                     to_id,
@@ -386,10 +415,15 @@ class RelayDaemon:
                 )
                 if found_step is not None:
                     self.store.record_input_step(rid, found_step, ts_ms=now)
+                    known_input_step = found_step
                     consumed = True
 
             has_async = host_inspect.has_unresolved_async_since(
-                to_id, int(relay["baseline_step_index"]), to_info.app_data_dir, self.app_data_dir
+                to_id,
+                int(relay["baseline_step_index"]),
+                to_info.app_data_dir,
+                self.app_data_dir,
+                min_expected_step=known_input_step,
             )
             if has_async is None:
                 # Transcript unreadable/corrupted -> fail closed, retain occupancy
@@ -415,7 +449,7 @@ class RelayDaemon:
         for relay in self.store.get_occupied_callbacks():
             rid = str(relay["id"])
             from_id = str(relay["from_id"])
-            from_lookup = host_inspect.lookup_conversation(from_id, self.app_data_dir)
+            from_lookup = self._lookup_conversation(from_id)
             if from_lookup.state == "read_error":
                 continue
             if from_lookup.state == "not_found" or (from_lookup.info is not None and from_lookup.info.killed):
@@ -425,40 +459,32 @@ class RelayDaemon:
             from_info = from_lookup.info
 
             cb_saw_running = bool(int(relay["callback_saw_running"]))
-            if from_info.status == host_inspect.RUNNING_STATUS or from_info.not_fully_idle:
+            if from_info.status == host_inspect.RUNNING_STATUS:
                 if not cb_saw_running:
                     self.store.mark_callback_saw_running(rid, ts_ms=now)
-                self._idle_since.pop(from_id, None)
                 continue
 
             cb_consumed = cb_saw_running
             if not cb_consumed and relay["callback_marker"]:
-                found_step = host_inspect.find_marker_in_transcript(
+                cb_consumed = host_inspect.has_attributed_callback_response(
                     from_id,
                     str(relay["callback_marker"]),
                     int(relay["callback_baseline_step"]),
                     from_info.app_data_dir,
                     self.app_data_dir,
+                    known_own_callback_ids=self.store.get_known_callback_ids_for_owner(from_id),
                 )
-                if found_step is not None:
-                    cb_consumed = True
-
-            cb_has_async = host_inspect.has_unresolved_async_since(
-                from_id, int(relay["callback_baseline_step"]), from_info.app_data_dir, self.app_data_dir
-            )
-            if cb_has_async is None:
-                continue
-            if cb_has_async:
-                self._idle_since.pop(from_id, None)
-                continue
-
-            idle_dur = self._observe_idle_duration(from_id, from_info)
+            cb_idle_dur = self._observe_callback_idle_duration(from_id, from_info)
             ref_ms = int(relay["callback_accepted_ms"] or relay["callback_attempted_ms"] or relay["updated_ms"] or 0)
             age_ms = now - ref_ms
 
-            if cb_consumed and idle_dur >= OCCUPANCY_RELEASE_IDLE_SEC:
+            if cb_consumed and cb_idle_dur >= OCCUPANCY_RELEASE_IDLE_SEC:
                 self.store.release_callback_occupancy(rid, ts_ms=now)
-            elif age_ms >= int(OCCUPANCY_DRAIN_FALLBACK_SEC * 1000) and idle_dur >= OCCUPANCY_RELEASE_IDLE_SEC:
+            elif age_ms >= int(OCCUPANCY_DRAIN_FALLBACK_SEC * 1000) and cb_idle_dur >= OCCUPANCY_RELEASE_IDLE_SEC:
+                self._log(
+                    f"Releasing callback occupancy relay_id={rid} callback_status={relay['callback_status']} "
+                    f"age_ms={age_ms} reason=fallback"
+                )
                 self.store.release_callback_occupancy(rid, ts_ms=now)
 
     def _observe_waiting_replies(self) -> None:
@@ -474,7 +500,7 @@ class RelayDaemon:
             reply_debounce = float(custom_grace) if custom_grace is not None else IDLE_DEBOUNCE_REPLY_SEC
             no_reply_grace = float(custom_grace) if custom_grace is not None else NO_REPLY_IDLE_GRACE_SEC
 
-            to_lookup = host_inspect.lookup_conversation(to_id, self.app_data_dir)
+            to_lookup = self._lookup_conversation(to_id)
             if to_lookup.state == "read_error":
                 continue
             if to_lookup.state == "not_found" or (to_lookup.info is not None and to_lookup.info.killed):
@@ -495,7 +521,6 @@ class RelayDaemon:
             if to_info.status == host_inspect.RUNNING_STATUS or to_info.not_fully_idle:
                 if not int(relay["saw_running"]):
                     self.store.mark_saw_running(rid, ts_ms=now)
-                self._idle_since.pop(to_id, None)
 
             known_cbs = self.store.get_known_callback_ids_for_owner(to_id)
             inspection = host_inspect.inspect_attributed_reply(
@@ -640,7 +665,7 @@ class RelayDaemon:
             cb_timeout_ms = effective_cb_timeout * 1000
             cross_project = bool(int(relay["cross_project"]))
 
-            from_lookup = host_inspect.lookup_conversation(from_id, self.app_data_dir)
+            from_lookup = self._lookup_conversation(from_id)
             if from_lookup.state == "read_error":
                 continue
             if from_lookup.state == "not_found" or (from_lookup.info is not None and from_lookup.info.killed):
@@ -656,7 +681,7 @@ class RelayDaemon:
             assert from_lookup.info is not None
             from_info = from_lookup.info
 
-            to_lookup = host_inspect.lookup_conversation(str(relay["to_id"]), self.app_data_dir)
+            to_lookup = self._lookup_conversation(str(relay["to_id"]))
             if to_lookup.state == "read_error":
                 continue
 
@@ -708,7 +733,7 @@ class RelayDaemon:
             if self.store.is_recipient_occupied(from_id):
                 continue
 
-            idle_dur = self._observe_idle_duration(from_id, from_info)
+            idle_dur = self._observe_callback_idle_duration(from_id, from_info)
             if idle_dur < IDLE_DEBOUNCE_SEND_SEC:
                 continue
 
@@ -798,8 +823,8 @@ class RelayDaemon:
                 continue
             seen_targets.add(to_id)
 
-            from_lookup = host_inspect.lookup_conversation(from_id, self.app_data_dir)
-            to_lookup = host_inspect.lookup_conversation(to_id, self.app_data_dir)
+            from_lookup = self._lookup_conversation(from_id)
+            to_lookup = self._lookup_conversation(to_id)
             if from_lookup.state == "read_error" or to_lookup.state == "read_error":
                 continue
 

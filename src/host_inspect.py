@@ -112,6 +112,15 @@ def is_conversation_idle(info: ConversationInfo | None) -> bool:
     return info.status == IDLE_STATUS and not info.not_fully_idle
 
 
+def is_conversation_ready_for_callback(info: ConversationInfo | None) -> bool:
+    """Only for Origin SYSTEM_MESSAGE callback delivery and occupancy release.
+
+    A schedule or background task may keep not_fully_idle true. Never use this
+    for Target completion, Target drain, or ordinary outbound delivery.
+    """
+    return info is not None and not info.killed and info.status == IDLE_STATUS
+
+
 def parse_system_message_envelope(content: str) -> ParsedSystemEnvelope:
     """Strictly parse the host <SYSTEM_MESSAGE> wrapper and its FIRST [Message] header."""
     text = (content or "").lstrip("\ufeff")
@@ -752,20 +761,28 @@ def has_unresolved_async_since(
     baseline_step_index: int,
     conversation_app_data_dir: str = "",
     app_data_dir: Path | None = None,
+    *,
+    min_expected_step: int | None = None,
 ) -> bool | None:
     """Check if target has unresolved async background task steps after baseline_step_index.
 
     Returns:
         True  - confirmed unresolved background task exists
         False - transcript checked cleanly and no unresolved background task exists
-        None  - transcript read error or mid-file corruption (caller must fail closed)
+        None  - transcript read error, mid-file corruption, or step regression below known input/baseline (fail closed)
     """
     t_path, full_path = get_transcript_paths(conversation_id, conversation_app_data_dir, app_data_dir)
     parsed = _parse_jsonl_strict(t_path)
     if parsed.read_error or parsed.corrupted_mid_file:
         return None
+    required_step = max(baseline_step_index, min_expected_step) if min_expected_step is not None else baseline_step_index
     if not parsed.exists:
+        if min_expected_step is not None and min_expected_step >= 0:
+            return None
         return False
+    max_step = max((obj["step_index"] for _, obj in parsed.entries if isinstance(obj.get("step_index"), int)), default=-1)
+    if required_step >= 0 and max_step < required_step:
+        return None
     post_entries = [
         (idx, obj)
         for idx, obj in parsed.entries
@@ -789,6 +806,128 @@ def has_unresolved_async_since(
             if kind == InputKind.INTERNAL:
                 internal_details[int(obj["step_index"])] = detail
     return _detect_unresolved_async_tasks(post_entries, internal_details, conversation_id)
+
+
+@dataclass(frozen=True)
+class _RelayTranscript:
+    post_entries: list[tuple[int, dict[str, Any]]]
+    full_cache: _FullTranscriptCache
+    own_steps: list[int]
+    competing_steps: list[int]
+    internal_details: dict[int, str]
+
+
+def _read_relay_transcript(
+    conversation_id: str,
+    baseline_step_index: int,
+    marker: str,
+    conversation_app_data_dir: str,
+    app_data_dir: Path | None,
+    known_own_callback_ids: set[str] | None = None,
+    *,
+    min_expected_step: int | None = None,
+) -> _RelayTranscript | str:
+    """Classify post-baseline inputs from one snapshot, or return the failure reason."""
+    path, full_path = get_transcript_paths(conversation_id, conversation_app_data_dir, app_data_dir)
+    parsed = _parse_jsonl_strict(path)
+    if not parsed.exists:
+        return "transcript_missing"
+    if parsed.read_error:
+        return "transcript_read_error"
+    if parsed.corrupted_mid_file:
+        return "transcript_corrupted"
+    max_step = max((obj["step_index"] for _, obj in parsed.entries if isinstance(obj.get("step_index"), int)), default=-1)
+    required_step = max(baseline_step_index, min_expected_step) if min_expected_step is not None else baseline_step_index
+    if required_step >= 0 and max_step < required_step:
+        return "transcript_step_regressed"
+
+    post_entries = [
+        (idx, obj)
+        for idx, obj in parsed.entries
+        if isinstance(obj.get("step_index"), int) and obj["step_index"] > baseline_step_index
+    ]
+    post_entries.sort(key=lambda item: item[1]["step_index"])
+    full_cache = _FullTranscriptCache(full_path)
+    child_cache: dict[str, bool | None] = {}
+    own_steps: list[int] = []
+    competing_steps: list[int] = []
+    internal_details: dict[int, str] = {}
+    for idx, obj in post_entries:
+        if obj.get("type") not in INPUT_STEP_TYPES:
+            continue
+        content, _, _ = _resolve_entry_content(obj, idx, full_cache)
+        kind, detail = classify_input_step(
+            obj,
+            content,
+            conversation_id=conversation_id,
+            outbound_marker=marker,
+            app_data_dir=app_data_dir,
+            known_own_callback_ids=known_own_callback_ids,
+            child_cache=child_cache,
+        )
+        step = obj["step_index"]
+        if kind == InputKind.OWN_RELAY:
+            own_steps.append(step)
+        elif kind == InputKind.INTERNAL:
+            internal_details[step] = detail
+        else:
+            competing_steps.append(step)
+    return _RelayTranscript(post_entries, full_cache, own_steps, competing_steps, internal_details)
+
+
+def has_attributed_callback_response(
+    conversation_id: str,
+    callback_marker: str,
+    baseline_step_index: int,
+    conversation_app_data_dir: str = "",
+    app_data_dir: Path | None = None,
+    *,
+    known_own_callback_ids: set[str] | None = None,
+) -> bool:
+    """A tool-free final answer proves callback consumption even with pending Origin tasks."""
+    transcript = _read_relay_transcript(
+        conversation_id, baseline_step_index, callback_marker, conversation_app_data_dir,
+        app_data_dir, known_own_callback_ids,
+    )
+    if isinstance(transcript, str) or len(transcript.own_steps) != 1:
+        return False
+    start = transcript.own_steps[0]
+    end = next((step for step in transcript.competing_steps if step > start), None)
+    window_entries = [
+        (idx, obj) for idx, obj in transcript.post_entries
+        if start < obj["step_index"] and (end is None or obj["step_index"] < end)
+    ]
+    return _select_final_planner_response(
+        window_entries, transcript.full_cache, internal_details_by_step=transcript.internal_details
+    ) is not None
+
+
+def verify_waiting_relay_safe_to_replace(
+    conversation_id: str,
+    baseline_step_index: int,
+    outbound_marker: str,
+    conversation_app_data_dir: str = "",
+    app_data_dir: Path | None = None,
+    *,
+    input_step_index: int | None = None,
+) -> tuple[bool, str, int | None]:
+    """Require a trustworthy Target transcript, no pending tasks and evidence of consumption."""
+    transcript = _read_relay_transcript(
+        conversation_id,
+        baseline_step_index,
+        outbound_marker,
+        conversation_app_data_dir,
+        app_data_dir,
+        min_expected_step=input_step_index,
+    )
+    if isinstance(transcript, str):
+        return False, transcript, None
+    if _detect_unresolved_async_tasks(transcript.post_entries, transcript.internal_details, conversation_id):
+        return False, "unresolved_async_tasks", None
+    if input_step_index is None and not transcript.own_steps:
+        return False, "outbound_marker_not_observed_in_transcript", None
+    observed_step = input_step_index if input_step_index is not None else max(transcript.own_steps)
+    return True, "ok", observed_step
 
 
 def inspect_attributed_reply(

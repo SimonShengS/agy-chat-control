@@ -361,7 +361,7 @@ class AgyChatControlV02Tests(unittest.TestCase):
 
     def test_completion_marker_missing_never_falls_back_and_reports_specific_timeout(self) -> None:
         clock = FakeClock()
-        r1, _, _, _ = self.store.enqueue_relay(
+        r1, _, _, _, _ = self.store.enqueue_relay(
             from_id=self.master,
             to_id=self.worker_b,
             from_project_id="proj-1",
@@ -398,7 +398,7 @@ class AgyChatControlV02Tests(unittest.TestCase):
 
     def test_idle_grace_sec_delays_early_completion_and_unresolved_async_blocks_drain(self) -> None:
         clock = FakeClock()
-        r1, _, _, _ = self.store.enqueue_relay(
+        r1, _, _, _, _ = self.store.enqueue_relay(
             from_id=self.master,
             to_id=self.worker_b,
             from_project_id="proj-1",
@@ -448,7 +448,7 @@ class AgyChatControlV02Tests(unittest.TestCase):
         )
         try:
             daemon.tick()
-            r1, _, _, _ = self.store.enqueue_relay(
+            r1, _, _, _, _ = self.store.enqueue_relay(
                 from_id=self.master,
                 to_id=self.worker_b,
                 from_project_id="proj-1",
@@ -508,7 +508,7 @@ class AgyChatControlV02Tests(unittest.TestCase):
             daemon.close()
 
     def test_retry_callback_rejects_unknown_and_already_attempted_callbacks(self) -> None:
-        r1, _, _, _ = self.store.enqueue_relay(
+        r1, _, _, _, _ = self.store.enqueue_relay(
             from_id=self.master, to_id=self.worker_b, from_project_id="proj-1", to_project_id="proj-1",
             cross_project=False, raw_message="x",
         )
@@ -522,7 +522,7 @@ class AgyChatControlV02Tests(unittest.TestCase):
             self.service.handle_retry_callback({"from_conversation_id": self.master, "message_id": r1["id"]})
 
         # Even if marked failed after an attempt (callback_attempted_ms > 0), MUST refuse retry!
-        r2, _, _, _ = self.store.enqueue_relay(
+        r2, _, _, _, _ = self.store.enqueue_relay(
             from_id=self.master, to_id=self.worker_b, from_project_id="proj-1", to_project_id="proj-1",
             cross_project=False, raw_message="y",
         )
@@ -642,11 +642,11 @@ class AgyChatControlV02Tests(unittest.TestCase):
 
     # --- Astra v0.2 Review Regression Tests (P0-1, P0-2, P1-1, P1-2, P1-3, P1-4, Legacy Migration) ---
 
-    def test_p0_1_unresolved_async_blocks_drain_past_60s_for_outbound_and_callback_and_read_error(self) -> None:
-        """P0-1: Background task running >60s while host is IDLE must retain BOTH outbound and callback occupancy."""
+    def test_p0_1_async_blocks_target_drain_but_allows_attributed_callback_release(self) -> None:
+        """P0-1: Unresolved tasks block Target drain only."""
         clock = FakeClock()
         # 1. Outbound fire-and-forget (auto_reply=False) with background task lasting 120s
-        r1, _, _, _ = self.store.enqueue_relay(
+        r1, _, _, _, _ = self.store.enqueue_relay(
             from_id=self.master,
             to_id=self.worker_b,
             from_project_id="proj-1",
@@ -706,8 +706,8 @@ class AgyChatControlV02Tests(unittest.TestCase):
             daemon.tick()
             self.assertEqual(self.store.get_relay_internal(r1["id"])["target_occupied"], 0)
 
-            # 2. Symmetric callback drain: master launches background task after receiving callback -> holds >60s!
-            r2, _, _, _ = self.store.enqueue_relay(
+            # 2. Origin may schedule more work before its final response.
+            r2, _, _, _, _ = self.store.enqueue_relay(
                 from_id=self.master,
                 to_id=self.worker_b,
                 from_project_id="proj-1",
@@ -731,25 +731,6 @@ class AgyChatControlV02Tests(unittest.TestCase):
                     {"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": _sys_envelope("system", f"{cb_marker}\nok")},
                     {"step_index": 2, "source": "SYSTEM", "type": "GENERIC", "status": "RUNNING", "content": "master follow-up task"},
                     {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Processing callback asynchronously"},
-                ],
-            )
-            daemon.tick()
-            clock.advance(120.0)
-            daemon.tick()
-            clock.advance(10.0)
-            daemon.tick()
-            self.assertEqual(self.store.get_relay_internal(r2["id"])["callback_occupied"], 1)
-
-            # Once master's task-2 completes, callback occupancy releases cleanly
-            _write_transcript(
-                self.app_data,
-                self.master,
-                [
-                    {"step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "init"},
-                    {"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": _sys_envelope("system", f"{cb_marker}\nok")},
-                    {"step_index": 2, "source": "SYSTEM", "type": "GENERIC", "status": "RUNNING", "content": "master follow-up task"},
-                    {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Processing"},
-                    {"step_index": 4, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": _sys_envelope(f"{self.master}/task-2", "Done")},
                 ],
             )
             daemon.tick()
@@ -838,7 +819,7 @@ class AgyChatControlV02Tests(unittest.TestCase):
     def test_p1_2_missed_running_async_wake_resets_idle_grace_sec(self) -> None:
         """P1-2: When target was idle > grace before a missed-RUNNING async wake + new reply, idle_grace_sec resets cleanly."""
         clock = FakeClock()
-        r1, _, _, _ = self.store.enqueue_relay(
+        r1, _, _, _, _ = self.store.enqueue_relay(
             from_id=self.master,
             to_id=self.worker_b,
             from_project_id="proj-1",
@@ -960,7 +941,7 @@ class AgyChatControlV02Tests(unittest.TestCase):
 
         # Also create a relay with a huge error string for each heavy target
         for cid in heavy_ids:
-            r, _, _, _ = self.store.enqueue_relay(
+            r, _, _, _, _ = self.store.enqueue_relay(
                 from_id=self.master,
                 to_id=cid,
                 from_project_id="proj-1",

@@ -386,7 +386,7 @@ class ChatRelayTests(unittest.TestCase):
             )
 
         # P1-5: cancelling an already-sent waiting_reply still counts toward rate limit!
-        sent_row, _, _, _ = self.store.enqueue_relay(
+        sent_row, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-a",
             to_id="conv-c",
             from_project_id="proj-1",
@@ -521,7 +521,7 @@ class ChatRelayTests(unittest.TestCase):
             "conv-a",
             [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "init"}],
         )
-        r_ab, _, _, _ = self.store.enqueue_relay(
+        r_ab, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-a",
             to_id="conv-b",
             from_project_id="proj-1",
@@ -574,7 +574,7 @@ class ChatRelayTests(unittest.TestCase):
 
     def test_p0_2_cancel_immediately_after_accepted_keeps_occupancy_on_stale_idle(self) -> None:
         clock = FakeClock()
-        r1, _, _, _ = self.store.enqueue_relay(
+        r1, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-a",
             to_id="conv-b",
             from_project_id="proj-1",
@@ -615,7 +615,7 @@ class ChatRelayTests(unittest.TestCase):
 
     def test_p0_4_callback_fail_closed_when_target_missing_or_project_changed(self) -> None:
         clock = FakeClock()
-        r1, _, _, _ = self.store.enqueue_relay(
+        r1, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-a",
             to_id="conv-b",
             from_project_id="proj-1",
@@ -651,7 +651,7 @@ class ChatRelayTests(unittest.TestCase):
             daemon.close()
 
         # Also test project changed before callback
-        r2, _, _, _ = self.store.enqueue_relay(
+        r2, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-a",
             to_id="conv-c",
             from_project_id="proj-1",
@@ -679,7 +679,7 @@ class ChatRelayTests(unittest.TestCase):
 
     def test_p0_4_transient_host_db_read_error_preserves_waiting_state(self) -> None:
         clock = FakeClock()
-        r1, _, _, _ = self.store.enqueue_relay(
+        r1, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-a",
             to_id="conv-b",
             from_project_id="proj-1",
@@ -726,7 +726,7 @@ class ChatRelayTests(unittest.TestCase):
             raise AssertionError("Crash recovery must NEVER auto-resend!")
 
         # Callback confirmed in events (set up before claiming active outbound on conv-b)
-        r_cb_ok, _, _, _ = self.store.enqueue_relay(
+        r_cb_ok, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-a", to_id="conv-b", from_project_id="proj-1", to_project_id="proj-1",
             cross_project=False, raw_message="cb_ok", ts_ms=clock.get_wall_ms(),
         )
@@ -745,7 +745,7 @@ class ChatRelayTests(unittest.TestCase):
         )
 
         # Callback unconfirmed -> callback_status='unknown' (preserves status='completed'!)
-        r_cb_unk, _, _, _ = self.store.enqueue_relay(
+        r_cb_unk, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-c", to_id="conv-b", from_project_id="proj-1", to_project_id="proj-1",
             cross_project=False, raw_message="cb_unk", ts_ms=clock.get_wall_ms(),
         )
@@ -759,7 +759,7 @@ class ChatRelayTests(unittest.TestCase):
         ))
 
         # Outbound confirmed in events (on conv-b, now free!)
-        r_out_ok, _, _, _ = self.store.enqueue_relay(
+        r_out_ok, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-a", to_id="conv-b", from_project_id="proj-1", to_project_id="proj-1",
             cross_project=False, raw_message="out_ok", ts_ms=clock.get_wall_ms(),
         )
@@ -770,7 +770,7 @@ class ChatRelayTests(unittest.TestCase):
         )
 
         # Outbound unconfirmed -> delivery_unknown (on conv-other via cross_project so it doesn't collide with conv-c!)
-        r_out_unk, _, _, _ = self.store.enqueue_relay(
+        r_out_unk, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-a", to_id="conv-other", from_project_id="proj-1", to_project_id="proj-2",
             cross_project=True, raw_message="out_unk", ts_ms=clock.get_wall_ms(),
         )
@@ -827,11 +827,11 @@ class ChatRelayTests(unittest.TestCase):
         )
         try:
             daemon.tick()
-            r_slow, _, _, _ = self.store.enqueue_relay(
+            r_slow, _, _, _, _ = self.store.enqueue_relay(
                 from_id="conv-a", to_id="conv-b", from_project_id="proj-1", to_project_id="proj-1",
                 cross_project=False, raw_message="slow", auto_reply=False, ts_ms=clock.get_wall_ms(),
             )
-            r_fast, _, _, _ = self.store.enqueue_relay(
+            r_fast, _, _, _, _ = self.store.enqueue_relay(
                 from_id="conv-a", to_id="conv-c", from_project_id="proj-1", to_project_id="proj-1",
                 cross_project=False, raw_message="fast", auto_reply=False, ts_ms=clock.get_wall_ms(),
             )
@@ -1127,15 +1127,15 @@ class ChatRelayTests(unittest.TestCase):
         )
         try:
             daemon.tick()
-            r1, _, _, _ = self.store.enqueue_relay(
+            r1, _, _, _, _ = self.store.enqueue_relay(
                 from_id="conv-a", to_id="conv-b", from_project_id="proj-1", to_project_id="proj-1",
                 cross_project=False, raw_message="m1", auto_reply=False, ts_ms=clock.get_wall_ms(),
             )
-            r2, _, _, _ = self.store.enqueue_relay(
+            r2, _, _, _, _ = self.store.enqueue_relay(
                 from_id="conv-a", to_id="conv-c", from_project_id="proj-1", to_project_id="proj-1",
                 cross_project=False, raw_message="m2", auto_reply=False, ts_ms=clock.get_wall_ms(),
             )
-            r3, _, _, _ = self.store.enqueue_relay(
+            r3, _, _, _, _ = self.store.enqueue_relay(
                 from_id="conv-a", to_id="conv-other", from_project_id="proj-1", to_project_id="proj-2",
                 cross_project=True, raw_message="m3", auto_reply=False, ts_ms=clock.get_wall_ms(),
             )
@@ -1160,7 +1160,7 @@ class ChatRelayTests(unittest.TestCase):
 
     def test_ambiguous_retains_occupancy_even_when_target_snapshot_is_idle(self) -> None:
         clock = FakeClock()
-        r1, _, _, _ = self.store.enqueue_relay(
+        r1, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-a", to_id="conv-b", from_project_id="proj-1", to_project_id="proj-1",
             cross_project=False, raw_message="ask", ts_ms=clock.get_wall_ms(),
         )
@@ -1205,14 +1205,14 @@ class ChatRelayTests(unittest.TestCase):
 
     def test_unified_recipient_serialization_blocks_callback_while_conversation_occupied(self) -> None:
         clock = FakeClock()
-        r_ca, _, _, _ = self.store.enqueue_relay(
+        r_ca, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-c", to_id="conv-a", from_project_id="proj-1", to_project_id="proj-1",
             cross_project=False, raw_message="C asks A", ts_ms=clock.get_wall_ms(),
         )
         self.assertIsNotNone(self.store.claim_outbound_sending(r_ca["id"], 0, 1, ts_ms=clock.get_wall_ms()))
         self.assertTrue(self.store.mark_outbound_accepted(r_ca["id"], True, ts_ms=clock.get_wall_ms()))
 
-        r_ab, _, _, _ = self.store.enqueue_relay(
+        r_ab, _, _, _, _ = self.store.enqueue_relay(
             from_id="conv-a", to_id="conv-b", from_project_id="proj-1", to_project_id="proj-1",
             cross_project=False, raw_message="A asks B", ts_ms=clock.get_wall_ms(),
         )

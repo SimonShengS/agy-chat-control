@@ -8,7 +8,7 @@ description: >-
   coordinate with another existing Antigravity conversation.
 ---
 
-# AGY Chat Control Usage Guide (v0.2.0)
+# AGY Chat Control Usage Guide (v0.2.1)
 
 The `agy-chat-control` plugin provides 6 MCP tools on server `control`:
 
@@ -39,3 +39,16 @@ The `agy-chat-control` plugin provides 6 MCP tools on server `control`:
    - If the inline excerpt was truncated, read `full_reply_file` (or call `get_relay_status` with `include_full_reply=true`) for the complete text.
    - Report the result to the user (or continue the user's stated workflow). **Never send an automatic acknowledgement back** to the target conversation, to prevent infinite ping-pong loops.
    - If chaining a follow-up relay that was explicitly requested by the user, pass `parent_message_id` from the prior relay.
+
+## Scheduling and stalled requests
+
+| Role | When the Sidecar can proceed |
+|---|---|
+| Target of an ordinary message | Delivery, completion and release require stable, full `IDLE`. Unresolved async work keeps the target occupied. |
+| Origin receiving a callback | Stable `IDLE` permits callback delivery and release even with `not_fully_idle=true` from a schedule or background task. Actual `RUNNING` blocks both. |
+
+Each recipient still has one shared slot. Avoid nested waits such as `A -> M -> B`. While A is waiting for M's reply, B's callback to M cannot enter that slot. Have A dispatch directly to both workers when possible.
+
+1. Check `target_idle` (host state) and `blocking_relays` (your own other requests to this target) on both accepted and rejected sends. An empty list can coexist with `busy_reasons=["relay_occupied"]` when another caller holds the slot. Use `get_relay_status` to inspect a specific request.
+2. Only when the intended action is to supersede a stalled request, pass its exact `message_id` as `replace_waiting_message_id` with `if_target_busy="queue"`. The old request must still be yours, `waiting_reply` and occupying the same target. The target must be fully idle with a readable, consistent transcript, evidence of consumption and no unresolved async work.
+3. Success returns `replaced_waiting_message_id`. This cancels the old wait and queues the new request atomically. It cannot undo prior work or bypass the Sidecar's safe release of the old slot. A failed replacement leaves the old wait untouched. For retries, reuse the same `request_id` and all original parameters, including the replacement ID.
